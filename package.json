@@ -12,6 +12,9 @@
     "extension"
   ],
   "license": "MIT",
+  "scripts": {
+    "test": "echo \"No tests\""
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/huang-x-h/pi-weixinbot.git"
@@ -26,8 +29,8 @@
     ]
   },
   "peerDependencies": {
-    "@mariozechner/pi-ai": "*",
     "@mariozechner/pi-agent-core": "*",
+    "@mariozechner/pi-ai": "*",
     "@mariozechner/pi-coding-agent": "*"
   },
   "dependencies": {

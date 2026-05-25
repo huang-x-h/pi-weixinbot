@@ -15,6 +15,61 @@ import type {
   BaseInfo,
 } from "./types.ts";
 
+// ============================================================================
+// 错误类型
+// ============================================================================
+
+interface ApiErrorInfo {
+  code: string;
+  message: string;
+  errcode?: number;
+  errmsg?: string;
+}
+
+function parseApiError(response: any, httpStatus: number, rawText: string): ApiErrorInfo {
+  // 优先尝试从 JSON body 中解析 errcode/errmsg
+  let errcode: number | undefined;
+  let errmsg: string | undefined;
+
+  if (response && typeof response === "object") {
+    errcode = response.errcode ?? response.ret;
+    errmsg = response.errmsg;
+  }
+
+  // 尝试从原始文本中提取 errcode/errmsg
+  if (errcode === undefined) {
+    const errcodeMatch = rawText.match(/"errcode"\s*:\s*(-?\d+)/);
+    if (errcodeMatch) errcode = parseInt(errcodeMatch[1], 10);
+  }
+  if (errmsg === undefined) {
+    const errmsgMatch = rawText.match(/"errmsg"\s*:\s*"([^"]+)"/);
+    if (errmsgMatch) errmsg = errmsgMatch[1];
+  }
+
+  const code = errcode !== undefined ? String(errcode) : String(httpStatus);
+  const message = errmsg || rawText.slice(0, 200) || `HTTP ${httpStatus}`;
+
+  return { code, message, errcode, errmsg };
+}
+
+class ApiError extends Error {
+  code: string;
+  errcode?: number;
+  errmsg?: string;
+
+  constructor(info: ApiErrorInfo) {
+    super(info.message);
+    this.name = "ApiError";
+    this.code = info.code;
+    this.errcode = info.errcode;
+    this.errmsg = info.errmsg;
+  }
+
+  get display(): string {
+    return `错误码 ${this.code}：${this.message}`;
+  }
+}
+
 // 常量
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -99,7 +154,9 @@ async function postRequest(params: {
     clearTimeout(timeout);
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${text}`);
+      let json: any;
+      try { json = JSON.parse(text); } catch { json = {}; }
+      throw new ApiError(parseApiError(json, res.status, text));
     }
     return text;
   } catch (err) {
@@ -132,7 +189,9 @@ async function getRequest(params: {
     clearTimeout(timeout);
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${text}`);
+      let json: any;
+      try { json = JSON.parse(text); } catch { json = {}; }
+      throw new ApiError(parseApiError(json, res.status, text));
     }
     return text;
   } catch (err) {
@@ -329,3 +388,6 @@ export async function getQRCodeStatus(qrcode: string, baseUrl: string = "https:/
   });
   return JSON.parse(rawText);
 }
+
+// 导出错误类型供外部使用
+export { ApiError };

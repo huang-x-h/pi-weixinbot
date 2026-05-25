@@ -148,7 +148,6 @@ export default function (pi: ExtensionAPI) {
   // 初始化
   const SESSION_ID = getSessionId();
 
-  console.log(`[weixinbot] 会话ID: ${SESSION_ID.slice(0, 8)}`);
 
   // 全局状态
   let currentAccount: (WeixinAccountData & { accountId: string }) | null = null;
@@ -237,7 +236,7 @@ export default function (pi: ExtensionAPI) {
 
     // 检查账户是否匹配
     if (message.accountId !== currentAccount?.accountId) {
-      console.log(`[weixinbot] 账户不匹配，跳过消息`);
+      console.log(`[weixinbot] 账户不匹配`);
       pendingMessages.shift();
       isProcessing = false;
       processMessageQueue(ctx);
@@ -250,9 +249,10 @@ export default function (pi: ExtensionAPI) {
 
     try {
       await pi.sendUserMessage([{ type: "text", text: message.text }], { deliverAs: "followUp" });
-      console.log(`[weixinbot] 消息已发送给AI: reqId=${message.reqId.slice(0, 8)}, user=${message.userId.slice(0, 8)}...`);
+      console.log(`[weixinbot] → AI`);
     } catch (err: any) {
-      console.error(`[weixinbot] 发送消息给AI失败:`, err.message);
+      console.error(`[weixinbot] → AI 失败: ${err.message}`);
+
       replyToMap.delete(message.reqId);
       pendingMessages.shift(); // 发送失败，从队列移除
       isProcessing = false;
@@ -288,7 +288,7 @@ export default function (pi: ExtensionAPI) {
 
     let getUpdatesBuf = "";
 
-    console.log(`[weixinbot] 启动消息监控 (account=${currentAccount.accountId.slice(0, 8)}...)`);
+    console.log(`[weixinbot] 启动监控`);
 
     async function poll() {
       if (abortSignal.aborted) return;
@@ -301,11 +301,11 @@ export default function (pi: ExtensionAPI) {
           timeoutMs: 35000,
         });
 
-        if (resp.ret !== 0 && resp.ret !== undefined) {
-          console.error(`[weixinbot] getUpdates 错误: ret=${resp.ret}, errcode=${resp.errcode}`);
+        if (typeof resp.ret === "number" && resp.ret !== 0) {
+          console.log(`[weixinbot] getUpdates: ret=${resp.ret}, errcode=${resp.errcode}`);
           if (resp.errcode === -14) {
             // Session 过期
-            console.log(`[weixinbot] Session 已过期，请重新登录`);
+            console.log(`[weixinbot] ⚠️ Session 过期`);
             isConnected = false;
             // 发送通知给用户
             if (piInstance) {
@@ -361,14 +361,14 @@ export default function (pi: ExtensionAPI) {
               contextToken: msg.context_token,
             });
 
-            console.log(`[weixinbot] 收到消息: from=${fromUserId.slice(0, 8)}..., body=${textBody.slice(0, 50)}...`);
           }
 
           // 处理消息队列
           processMessageQueue();
         }
       } catch (err) {
-        console.error(`[weixinbot] getUpdates 异常:`, err);
+        console.error(`[weixinbot] getUpdates 异常: ${err}`);
+
       }
 
       // 继续轮询
@@ -384,7 +384,7 @@ export default function (pi: ExtensionAPI) {
     if (monitorAbortController) {
       monitorAbortController.abort();
       monitorAbortController = null;
-      console.log(`[weixinbot] 消息监控已停止`);
+      console.log(`[weixinbot] 监控停止`);
     }
   }
 
@@ -424,12 +424,11 @@ export default function (pi: ExtensionAPI) {
         const savedAccount = accounts.find(a => a.accountId === config.lastAccountId);
 
         if (savedAccount?.token) {
-          console.log(`[weixinbot] 发现已保存的账户，尝试直接加载...`);
 
           // 尝试获取排他锁
           const lockResult = await acquireLock(SESSION_ID, savedAccount.accountId);
           if (!lockResult.success) {
-            console.log(`[weixinbot] 无法获取锁: ${lockResult.message}`);
+            console.log(`[weixinbot] 无法获取锁`);
             if (ctx?.hasUI) {
               await ctx.ui.notify(`[weixinbot] ${lockResult.message}`, "error");
             }
@@ -443,7 +442,6 @@ export default function (pi: ExtensionAPI) {
           // 启动消息监控
           startMonitor(pi);
 
-          console.log(`[weixinbot] 已从缓存加载: ${savedAccount.accountId?.slice(0, 12)}...`);
 
           if (ctx?.hasUI) {
             await ctx.ui.notify(`[weixinbot] 微信已连接（从缓存加载）`, "info");
@@ -455,17 +453,14 @@ export default function (pi: ExtensionAPI) {
       }
 
       // 没有保存的账户，走二维码登录流程
-      console.log(`[weixinbot] 未发现已保存账户，开始扫码登录...`);
       loginInProgress = true;
       await updateStatus(ctx);
 
       const result = await fullQRLogin({
         onStatus: (status, message) => {
-          console.log(`[weixinbot] ${status}: ${message}`);
         },
         onQRCode: (url) => {
           // 可以在终端显示二维码
-          console.log(`[weixinbot] 二维码链接: ${url}`);
         },
       });
 
@@ -480,7 +475,7 @@ export default function (pi: ExtensionAPI) {
           // 尝试获取排他锁
           const lockResult = await acquireLock(SESSION_ID, result.accountId);
           if (!lockResult.success) {
-            console.log(`[weixinbot] 登录成功但无法获取锁: ${lockResult.message}`);
+            console.log(`[weixinbot] 无法获取锁`);
             if (ctx?.hasUI) {
               await ctx.ui.notify(`[weixinbot] ${lockResult.message}`, "error");
             }
@@ -501,12 +496,13 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      console.log(`[weixinbot] 登录失败: ${result.message}`);
+      console.log(`[weixinbot] 登录失败`);
       await updateStatus(ctx);
       return false;
     } catch (err) {
       loginInProgress = false;
-      console.error(`[weixinbot] 登录异常:`, err);
+      console.error(`[weixinbot] 登录异常: ${err}`);
+
       await updateStatus(ctx);
       return false;
     }
@@ -802,7 +798,6 @@ export default function (pi: ExtensionAPI) {
     // 获取对应的用户信息
     const replyTo = replyToMap.get(pendingMsg.reqId);
     if (!replyTo) {
-      console.log(`[weixinbot] 未找到待回复的用户信息: reqId=${pendingMsg.reqId.slice(0, 8)}...`);
       pendingMessages.shift(); // 清理队列
       replyToMap.delete(pendingMsg.reqId);
       await updateStatus(ctx); // 更新状态栏
@@ -818,7 +813,6 @@ export default function (pi: ExtensionAPI) {
     }
 
     if (!replyText.trim()) {
-      console.log(`[weixinbot] AI 回复为空，跳过发送`);
       pendingMessages.shift(); // 清理队列
       replyToMap.delete(pendingMsg.reqId);
       await updateStatus(ctx); // 更新状态栏
@@ -829,9 +823,9 @@ export default function (pi: ExtensionAPI) {
 
     try {
       await sendTextMessage(userId, replyText.trim(), contextToken);
-      console.log(`[weixinbot] AI 回复已发送给 ${userId.slice(0, 8)}... (${replyText.length} 字符)`);
+      console.log(`[weixinbot] → 已发送`);
     } catch (err: any) {
-      console.error(`[weixinbot] 发送 AI 回复失败:`, err.message);
+      console.error(`[weixinbot] → 发送失败: ${err.message}`);
     }
 
     // 清理
@@ -851,14 +845,12 @@ export default function (pi: ExtensionAPI) {
 
   // 会话启动时仅初始化状态（不自动连接微信）
   pi.on("session_start", async (_event, ctx) => {
-    console.log(`[weixinbot] 会话启动，等待用户执行 /weixin-login 连接微信...`);
     // 初始化状态栏
     await updateStatus(ctx);
   });
 
   // 会话关闭时停止监控并释放锁
   pi.on("session_shutdown", async (_event, _ctx) => {
-    console.log(`[weixinbot] 会话关闭，停止消息监控并释放锁`);
     stopMonitor();
     await releaseLock(SESSION_ID);
   });
@@ -867,7 +859,6 @@ export default function (pi: ExtensionAPI) {
   // 启动提示
   // ============================================================================
 
-  console.log(`[weixinbot] Extension loaded. 使用 /weixin-login 开始登录。`);
 }
 
 // 导出工具函数供外部使用
