@@ -139,8 +139,6 @@ pi -e ./src/weixin.ts
 
 | 工具名 | 说明 | 参数 |
 |--------|------|------|
-| 工具名 | 说明 | 参数 |
-|--------|------|------|
 | `weixin_login` | 登录微信（优先缓存，无缓存则扫码） | 无 |
 | `weixin_logout` | 退出微信登录并释放锁 | `accountId` (可选) |
 | `weixin_send` | 发送文本消息给微信用户 | `text`, `to` (可选) |
@@ -157,6 +155,24 @@ pi -e ./src/weixin.ts
 ## 工作原理
 
 本 extension 参考了 [Tencent/openclaw-weixin](https://github.com/Tencent/openclaw-weixin) 项目，实现以下功能：
+
+### 协议要点
+
+微信 iLink 的硬约束：**机器人不能主动发起对话，用户必须先给 Bot 发过消息**。
+`context_token` 就是这份凭证，因此：
+
+- 收到消息时会把 `context_token` 落盘到 `~/.pi/agent/weixin/accounts/{id}.context-tokens.json`
+- pi 重启后登录时自动恢复，**重启后仍能回复历史会话**
+- 发送时若未显式带 token，会回退查表
+
+官方流程里还有两个能力也已实现：
+
+| 端点 | 用途 |
+|------|------|
+| `getconfig` | 取 `typing_ticket`（每用户一次，缓存 24h） |
+| `sendtyping` | 显示/取消“正在输入”（处理期间 5s 续期） |
+| `msg/notifystart` | 启动时通知微信侧机器人上线 |
+| `msg/notifystop` | 关闭时通知微信侧机器人下线 |
 
 1. **扫码登录**：通过微信开放平台的 ilink API 获取二维码并轮询登录状态
 2. **消息接收**：使用长轮询（long-polling）方式从微信服务器获取新消息
@@ -181,7 +197,9 @@ pi -e ./src/weixin.ts
 ├── accounts.json      # 账户索引
 ├── accounts/          # 各账户数据
 │   ├── xxx.json       # 具体账户信息（token 等）
+│   └── xxx.context-tokens.json  # 各用户的 context_token（重启后仍可回复）
 ├── config.json        # 全局配置（最后登录的账户）
+├── qrcode-url.txt     # 最近一次登录二维码链接
 └── session.lock       # 当前持有锁的 session 信息（PID、心跳时间等）
 ```
 
