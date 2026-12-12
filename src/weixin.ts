@@ -12,10 +12,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { generate as generateQrCode } from "qrcode-terminal";
 
-import { getUpdates, sendMessage as sendWeixinMessage, DEFAULT_BASE_URL } from "./weixin-api.ts";
+import { getUpdates, sendMessage as sendWeixinMessage, notifyStart, notifyStop, DEFAULT_BASE_URL } from "./weixin-api.ts";
 import type { WeixinMessage, WeixinAccountData } from "./types.ts";
 import { fullQRLogin, getLoggedInAccounts, logoutAccount, getStateDir } from "./weixin-auth.ts";
 import { acquireLock, releaseLock, checkLockStatus, forceReleaseLock } from "./lock-manager.ts";
+import { setContextToken, getContextToken, restoreContextTokens, clearContextTokens } from "./context-tokens.ts";
+import { startTyping } from "./typing.ts";
 
 // ============================================================================
 // 常量与类型
@@ -175,13 +177,15 @@ export default function (pi: ExtensionAPI) {
 
   async function sendTextMessage(to: string, text: string, contextToken?: string): Promise<void> {
     if (!currentAccount?.token) throw new Error("未登录微信，请先登录");
+    // 没有显式传 context_token 时回退到持久化的凭证（重启后仍可回复历史会话）
+    const token = contextToken ?? (currentAccount ? getContextToken(currentAccount.accountId, to) : undefined);
     await sendWeixinMessage({
       baseUrl: currentAccount.baseUrl ?? DEFAULT_BASE_URL,
       token: currentAccount.token,
       to,
       text: filterMarkdown(text),
       clientId: generateClientId(),
-      contextToken,
+      contextToken: token,
     });
   }
 
@@ -228,6 +232,14 @@ export default function (pi: ExtensionAPI) {
     isProcessing = true;
     message.state = "sent";
 
+    // 显示“正在输入”（拿到 ticket 才发，拿不到则静默降级）
+    const stopTyping = await startTyping({
+      baseUrl: currentAccount!.baseUrl ?? DEFAULT_BASE_URL,
+      token: currentAccount!.token!,
+      userId: message.userId,
+      contextToken: message.contextToken,
+    });
+
     try {
       await pi.sendUserMessage([{ type: "text", text: `${MARKER} [${message.reqId}]\n${message.text}` }], {
         deliverAs: "followUp",
@@ -242,12 +254,14 @@ export default function (pi: ExtensionAPI) {
         message.attempts++;
         message.state = "queued";
         isProcessing = false;
+        await stopTyping();
         setTimeout(() => processMessageQueue(ctx), 500);
         return;
       }
 
       removePending(message.reqId);
       isProcessing = false;
+      await stopTyping();
       try {
         await sendTextMessage(message.userId, `⚠️ 处理消息失败：${reason}`, message.contextToken);
       } catch {
@@ -326,12 +340,17 @@ export default function (pi: ExtensionAPI) {
           const text = textBody ? [textBody, ...notes].join("\n") : notes.join("\n");
           if (!text) continue;
 
+          // context_token 是回复凭证，必须落盘：pi 重启后仍能回复历史会话
+          if (msg.context_token) {
+            setContextToken(currentAccount!.accountId, fromUserId, msg.context_token);
+          }
+
           pending.push({
             reqId: generateClientId(),
             text,
             accountId: currentAccount!.accountId,
             userId: fromUserId,
-            contextToken: msg.context_token,
+            contextToken: msg.context_token ?? getContextToken(currentAccount!.accountId, fromUserId),
             state: "queued",
             replied: false,
             createdAt: Date.now(),
@@ -417,7 +436,14 @@ export default function (pi: ExtensionAPI) {
     }
     currentAccount = account;
     isConnected = true;
+    // 恢复历史 context_token：重启后仍能回复之前发过消息的会话
+    const restored = restoreContextTokens(account.accountId);
+    if (restored > 0) console.log(`[weixinbot] 已恢复 ${restored} 个用户的 context_token`);
     startMonitor();
+    // 通知微信侧机器人已上线
+    notifyStart({ baseUrl: account.baseUrl ?? DEFAULT_BASE_URL, token: account.token }).catch((err) =>
+      console.error(`[weixinbot] notifystart 失败:`, err),
+    );
     await updateStatus(ctx);
     return true;
   }
@@ -474,9 +500,12 @@ export default function (pi: ExtensionAPI) {
 
   async function performLogout(accountId: string, ctx?: any): Promise<void> {
     logoutAccount(accountId);
+    clearContextTokens(accountId); // 登出时一并清掉凭证
     if (currentAccount?.accountId === accountId) {
       stopMonitor();
       await releaseLock(SESSION_ID);
+      // 通知微信侧机器人已下线
+      notifyStop({ baseUrl: currentAccount.baseUrl ?? DEFAULT_BASE_URL, token: currentAccount.token }).catch(() => {});
       currentAccount = null;
       isConnected = false;
     }

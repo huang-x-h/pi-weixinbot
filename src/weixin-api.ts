@@ -136,6 +136,75 @@ export async function sendMessage(params: {
   });
 }
 
+/** 获取用户配置（含 typing_ticket），每用户首次调用一次即可 */
+export async function getConfig(params: {
+  baseUrl: string;
+  token?: string;
+  ilinkUserId: string;
+  contextToken?: string;
+}): Promise<{ ret?: number; errmsg?: string; typing_ticket?: string }> {
+  const raw = await request({
+    method: "POST",
+    baseUrl: params.baseUrl,
+    endpoint: "ilink/bot/getconfig",
+    body: JSON.stringify({
+      ilink_user_id: params.ilinkUserId,
+      context_token: params.contextToken,
+      base_info: baseInfo(),
+    }),
+    token: params.token,
+    timeoutMs: 10000,
+  });
+  return JSON.parse(raw);
+}
+
+/** 发送打字状态：status 1=正在输入 2=取消 */
+export async function sendTyping(params: {
+  baseUrl: string;
+  token?: string;
+  ilinkUserId: string;
+  typingTicket: string;
+  status: 1 | 2;
+}): Promise<void> {
+  await request({
+    method: "POST",
+    baseUrl: params.baseUrl,
+    endpoint: "ilink/bot/sendtyping",
+    body: JSON.stringify({
+      ilink_user_id: params.ilinkUserId,
+      typing_ticket: params.typingTicket,
+      status: params.status,
+      base_info: baseInfo(),
+    }),
+    token: params.token,
+    timeoutMs: 10000,
+  });
+}
+
+/** 通知微信侧机器人已上线 */
+export async function notifyStart(params: { baseUrl: string; token?: string }): Promise<void> {
+  await request({
+    method: "POST",
+    baseUrl: params.baseUrl,
+    endpoint: "ilink/bot/msg/notifystart",
+    body: JSON.stringify({ base_info: baseInfo() }),
+    token: params.token,
+    timeoutMs: 10000,
+  });
+}
+
+/** 通知微信侧机器人已下线 */
+export async function notifyStop(params: { baseUrl: string; token?: string }): Promise<void> {
+  await request({
+    method: "POST",
+    baseUrl: params.baseUrl,
+    endpoint: "ilink/bot/msg/notifystop",
+    body: JSON.stringify({ base_info: baseInfo() }),
+    token: params.token,
+    timeoutMs: 10000,
+  });
+}
+
 export async function getQRCode(botType = "3"): Promise<{ qrcode: string; qrcode_img_content: string }> {
   const raw = await request({
     method: "GET",
