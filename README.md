@@ -96,7 +96,13 @@ pi -e ./src/weixin.ts
 
 登录逻辑：
 1. **优先检查缓存**：如果已有保存的 token，直接加载并连接（无需扫码）
-2. **无缓存时扫码**：系统显示二维码 → 微信扫描 → 手机确认 → 连接成功
+2. **无缓存时扫码**：显示二维码 → 微信扫描 → 手机确认 → 连接成功
+
+二维码展示位置：
+- **TUI 模式**：二维码显示在编辑器上方的组件区，不会被重绘冲掉
+- **终端模式**：直接打印到终端
+- 二维码对应的链接同时会写入 `~/.pi/agent/weixin/qrcode-url.txt`，
+  可以在手机浏览器里直接打开该链接完成登录
 
 > 💡 **提示**：首次登录需要扫码，后续重启后执行 `/weixin-login` 即可从缓存快速恢复。
 
@@ -185,7 +191,12 @@ pi -e ./src/weixin.ts
 pi-weixinbot/
 ├── package.json       # 包含 pi 配置入口
 ├── src/
-│   └── weixin.ts      # 扩展主入口
+│   ├── weixin.ts        # 扩展主入口（工具、命令、事件处理）
+│   ├── weixin-api.ts    # 微信 ilink API 封装
+│   ├── weixin-auth.ts   # 扫码登录 / 账户存储
+│   ├── lock-manager.ts  # session 排他锁
+│   └── types.ts         # 类型定义
+├── test/              # vitest 回归测试
 └── README.md
 ```
 
@@ -237,6 +248,17 @@ pi-weixinbot/
 - 检查是否有其他 pi 窗口/终端正在运行
 - 在其他 session 中执行登出或关闭该 session
 - 如果确认无其他 session 在运行，可使用 `weixin_force_unlock` 工具强制释放锁
+
+## 开发
+
+```bash
+npm install
+npm test          # vitest 回归测试
+npx tsc --noEmit  # 类型检查
+```
+
+回归测试覆盖：消息队列不卡死（agent 忙碌期间到达的消息不会丢）、
+多用户回复不串号、模型失败重试后回复仍能送达、`weixin_send` 发送目标正确。
 
 ## License
 

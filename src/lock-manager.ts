@@ -4,6 +4,7 @@
  */
 
 import { readFile, writeFile, unlink, stat } from "node:fs/promises";
+import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getStateDir } from "./weixin-auth.ts";
 
@@ -171,19 +172,32 @@ function startHeartbeat(sessionId: string, accountId?: string): void {
     }
   }, LOCK_HEARTBEAT_INTERVAL_MS);
 
-  // 确保进程退出时清理
+  registerExitCleanup(sessionId);
+}
+
+/**
+ * 注册进程退出时的锁清理。
+ *
+ * 只在“退出”这一种场景注册，且只注册一次：
+ * - 不监听 SIGINT/SIGTERM：那是 pi 自己要处理的，扩展不应劫持信号后直接 exit
+ *   （否则 pi 的 session 不会落盘、session_shutdown 也不会触发）
+ * - exit 回调里只能做同步操作，所以这里用 unlinkSync 删锁文件
+ */
+let exitCleanupRegistered = false;
+function registerExitCleanup(sessionId: string) {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+
   process.once("exit", () => {
-    releaseLock(sessionId);
-  });
-
-  process.once("SIGINT", () => {
-    releaseLock(sessionId);
-    process.exit(0);
-  });
-
-  process.once("SIGTERM", () => {
-    releaseLock(sessionId);
-    process.exit(0);
+    try {
+      const raw = readFileSync(getLockFilePath(), "utf-8");
+      const lock = JSON.parse(raw) as LockData;
+      if (lock.sessionId === sessionId) {
+        unlinkSync(getLockFilePath());
+      }
+    } catch {
+      // 锁文件不存在或无法读取，忽略
+    }
   });
 }
 

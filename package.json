@@ -13,7 +13,8 @@
   ],
   "license": "MIT",
   "scripts": {
-    "test": "echo \"No tests\""
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "repository": {
     "type": "git",
@@ -37,6 +38,7 @@
     "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "vitest": "^1.6.1"
   }
 }

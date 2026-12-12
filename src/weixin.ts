@@ -9,10 +9,10 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { homedir } from "node:os";
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@mariozechner/pi-ai";
+import { generate as generateQrCode } from "qrcode-terminal";
 
 import {
   getUpdates,
@@ -47,6 +47,15 @@ interface Session {
   contextToken?: string;
 }
 
+/** 待处理消息的生命周期状态 */
+type PendingState =
+  /** 已入队，尚未发送给 AI */
+  | "queued"
+  /** 已发送给 AI，等待回复 */
+  | "sent"
+  /** 已回复（或已放弃），终态 */
+  | "done";
+
 interface PendingMessage {
   reqId: string;
   type: string;
@@ -54,7 +63,22 @@ interface PendingMessage {
   accountId: string;
   userId: string;
   contextToken?: string;
+  state: PendingState;
+  /** 是否已经给该用户发出过回复（防止重复回复） */
+  replied: boolean;
+  createdAt: number;
+  /** 发送到 AI 失败时的重试次数 */
+  attempts: number;
 }
+
+/** 注入到 user 消息里的路由标记，agent_end 时据此把回复送回正确的用户 */
+const REPLY_MARKER_PREFIX = "[weixinbot]";
+
+/** 单条待处理消息的最长存活时间（超时后丢弃，避免队列无限增长） */
+const PENDING_TTL_MS = 10 * 60 * 1000;
+
+/** 发送到 AI 失败时的最大重试次数 */
+const MAX_SEND_ATTEMPTS = 3;
 
 // ============================================================================
 // 工具函数
@@ -157,9 +181,6 @@ export default function (pi: ExtensionAPI) {
 
   const pendingMessages: PendingMessage[] = [];
   let isProcessing = false;
-  let currentReqId: string | null = null;
-  // 使用 Map 跟踪多个待回复的用户，避免被覆盖
-  const replyToMap = new Map<string, { userId: string; contextToken?: string }>();
 
   // ============================================================================
   // 状态栏更新
@@ -180,7 +201,7 @@ export default function (pi: ExtensionAPI) {
       status += " ⏳ 登录中...";
     } else if (isConnected && currentAccount) {
       const accountShort = currentAccount.accountId.slice(0, 8);
-      const pending = pendingMessages.length;
+      const pending = pendingMessages.filter((m) => m.state !== "done").length;
       status += ` ✅ 已连接 | ${accountShort}... | 待处理:${pending}`;
     } else {
       status += " ❌ 已断开";
@@ -221,52 +242,117 @@ export default function (pi: ExtensionAPI) {
   // 消息队列处理
   // ============================================================================
 
-  async function processMessageQueue(ctx?: any) {
-    if (isProcessing || pendingMessages.length === 0) return;
-    isProcessing = true;
+  /** 查找待处理消息 */
+  function findPending(reqId: string): PendingMessage | undefined {
+    return pendingMessages.find((m) => m.reqId === reqId);
+  }
 
-    // 更新状态栏显示待处理消息数
-    if (ctx) await updateStatus(ctx);
+  /** 从队列中移除待处理消息 */
+  function removePending(reqId: string) {
+    const idx = pendingMessages.findIndex((m) => m.reqId === reqId);
+    if (idx !== -1) pendingMessages.splice(idx, 1);
+  }
 
-    const message = pendingMessages[0];
-    if (!message) {
-      isProcessing = false;
-      return;
+  /**
+   * 当前正在等待 AI 回复的消息（已发送但还没回复）。
+   * 手动发送（weixin_send）和 agent_end 的兜底路由都用它。
+   */
+  function currentTarget(): PendingMessage | undefined {
+    return pendingMessages.find((m) => m.state === "sent" && !m.replied);
+  }
+
+  /** 清理超时的待处理消息，防止队列无限增长 */
+  function cleanupPending() {
+    const now = Date.now();
+    for (let i = pendingMessages.length - 1; i >= 0; i--) {
+      const m = pendingMessages[i];
+      if (now - m.createdAt > PENDING_TTL_MS) {
+        pendingMessages.splice(i, 1);
+      }
     }
+  }
+
+  /** 构造发送给 AI 的文本，注入路由标记以便回复能定位到正确的用户 */
+  function buildPrompt(message: PendingMessage): string {
+    return `${REPLY_MARKER_PREFIX} [${message.reqId}]\n${message.text}`;
+  }
+
+  /** 从回复文本中剔除路由标记 */
+  function stripMarker(text: string): string {
+    return text.replace(/\[weixinbot\]\s*\[[^\]]*\]/g, "").trim();
+  }
+
+  /** 提取消息中的文本内容 */
+  function messageText(message: any): string {
+    if (!message?.content) return "";
+    if (typeof message.content === "string") return message.content;
+    let out = "";
+    for (const block of message.content) {
+      if (block?.type === "text" && typeof block.text === "string") out += block.text;
+    }
+    return out;
+  }
+
+  /**
+   * 处理消息队列。
+   *
+   * 关键点：每条消息发送后立即标记为 "sent"（而不是等到回复才出队），
+   * 这样后续消息不会被重复发送；回复由 agent_end 按 user/assistant 配对路由。
+   */
+  async function processMessageQueue(ctx?: any) {
+    if (isProcessing) return;
+
+    const message = pendingMessages.find((m) => m.state === "queued");
+    if (!message) return;
 
     // 检查账户是否匹配
     if (message.accountId !== currentAccount?.accountId) {
-      console.log(`[weixinbot] 账户不匹配`);
-      pendingMessages.shift();
-      isProcessing = false;
+      console.log(`[weixinbot] 账户不匹配，丢弃消息 ${message.reqId.slice(0, 8)}`);
+      removePending(message.reqId);
       processMessageQueue(ctx);
       return;
     }
 
-    currentReqId = message.reqId;
-    // 将用户信息存入 Map，而不是单个变量
-    replyToMap.set(message.reqId, { userId: message.userId, contextToken: message.contextToken });
+    isProcessing = true;
+    message.state = "sent";
 
     try {
-      await pi.sendUserMessage([{ type: "text", text: message.text }], { deliverAs: "followUp" });
-      console.log(`[weixinbot] → AI`);
+      await pi.sendUserMessage([{ type: "text", text: buildPrompt(message) }], { deliverAs: "followUp" });
+      console.log(`[weixinbot] → AI (${message.reqId.slice(0, 8)})`);
     } catch (err: any) {
-      console.error(`[weixinbot] → AI 失败: ${err.message}`);
+      const reason = err?.message ?? String(err);
+      console.error(`[weixinbot] → AI 失败: ${reason}`);
 
-      replyToMap.delete(message.reqId);
-      pendingMessages.shift(); // 发送失败，从队列移除
+      // Agent 忙（极少见）时有限次重试，避免消息静默丢失
+      if (message.attempts < MAX_SEND_ATTEMPTS && /already processing/i.test(reason)) {
+        message.attempts++;
+        message.state = "queued";
+        isProcessing = false;
+        setTimeout(() => processMessageQueue(ctx), 500);
+        return;
+      }
+
+      // 重试仍失败：丢弃并告知用户
+      removePending(message.reqId);
       isProcessing = false;
-      processMessageQueue(ctx); // 继续处理下一条
+      try {
+        await sendTextMessage(
+          message.userId,
+          `⚠️ 处理消息失败：${reason}`,
+          message.contextToken,
+        );
+      } catch {
+        // 通知失败就算了
+      }
+      processMessageQueue(ctx);
+      return;
     }
 
-    // 注意：不要立即从队列移除，等 AI 回复完成后再移除
-    // pendingMessages.shift(); // 移到 message_end 处理中
     isProcessing = false;
-    
-    // 继续处理队列中的下一条消息（如果有）
-    // 但如果上一条还在等待回复，这里可能会有问题
-    // 暂时只处理一条消息，等回复完成后再处理下一条
-    // processMessageQueue();
+    await updateStatus(ctx);
+
+    // 继续处理队列中的下一条
+    processMessageQueue(ctx);
   }
 
   // ============================================================================
@@ -359,8 +445,11 @@ export default function (pi: ExtensionAPI) {
               accountId: currentAccount!.accountId,
               userId: fromUserId,
               contextToken: msg.context_token,
+              state: "queued",
+              replied: false,
+              createdAt: Date.now(),
+              attempts: 0,
             });
-
           }
 
           // 处理消息队列
@@ -370,6 +459,9 @@ export default function (pi: ExtensionAPI) {
         console.error(`[weixinbot] getUpdates 异常: ${err}`);
 
       }
+
+      // 定期清理超时消息
+      cleanupPending();
 
       // 继续轮询
       if (!abortSignal.aborted) {
@@ -412,6 +504,63 @@ export default function (pi: ExtensionAPI) {
   // ============================================================================
   // 登录/登出
   // ============================================================================
+
+  /**
+   * 渲染登录二维码。
+   *
+   * 微信返回的 qrcode_img_content 是二维码指向的 HTTPS 链接（不是图片数据），
+   * 把这个链接编码成二维码即可扫码；也可以直接在手机上打开该链接。
+   */
+  function renderQrCode(url: string): string[] {
+    let output = "";
+    try {
+      generateQrCode(url, { small: true }, (qr) => {
+        output = qr;
+      });
+    } catch (err) {
+      console.error(`[weixinbot] 二维码渲染失败: ${err}`);
+      return [];
+    }
+    return output.split("\n");
+  }
+
+  /** 展示二维码：TUI 下显示为组件，终端模式下直接打印 */
+  async function showQrCode(url: string, ctx?: any) {
+    const lines = renderQrCode(url);
+    if (lines.length === 0) return;
+
+    // 保存二维码链接，方便在手机上直接打开
+    try {
+      await mkdir(getStateDir(), { recursive: true });
+      await writeFile(join(getStateDir(), "qrcode-url.txt"), url + "\n", "utf8");
+    } catch {
+      // 保存失败不影响扫码
+    }
+
+    if (ctx?.ui?.setWidget) {
+      // TUI: 显示在编辑器上方，不会被重绘冲掉
+      ctx.ui.setWidget("weixinbot-qr", lines);
+    } else {
+      // 终端模式: 直接打印
+      console.log(lines.join("\n"));
+    }
+
+    if (ctx?.hasUI) {
+      await ctx.ui.notify(
+        "请用微信扫描二维码完成登录（链接已保存到 ~/.pi/agent/weixin/qrcode-url.txt）",
+        "info",
+      );
+    }
+  }
+
+  /** 清除二维码显示 */
+  function clearQrCode(ctx?: any) {
+    try {
+      ctx?.ui?.setWidget?.("weixinbot-qr", undefined);
+    } catch {
+      // 忽略
+    }
+  }
 
   async function performLogin(ctx?: any): Promise<boolean> {
     try {
@@ -458,13 +607,15 @@ export default function (pi: ExtensionAPI) {
 
       const result = await fullQRLogin({
         onStatus: (status, message) => {
+          console.log(`[weixinbot] 登录状态: ${status}${message ? ` - ${message}` : ""}`);
         },
         onQRCode: (url) => {
-          // 可以在终端显示二维码
+          showQrCode(url, ctx);
         },
       });
 
       loginInProgress = false;
+      clearQrCode(ctx);
 
       if (result.connected && result.accountId) {
         // 加载保存的账户
@@ -535,14 +686,21 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
       try {
-        // 确定接收者
+        // 确定接收者：显式指定 > 当前正在处理的微信消息 > 最近一条
         let toUserId = params.to;
+        let contextToken: string | undefined;
+
+        const target = currentTarget();
+        if (!toUserId && target) {
+          toUserId = target.userId;
+          contextToken = target.contextToken;
+        }
 
         if (!toUserId) {
-          // 使用当前会话的用户 ID
-          const currentMsg = pendingMessages.find(m => m.reqId === currentReqId);
-          if (currentMsg) {
-            toUserId = currentMsg.userId;
+          const recent = pendingMessages[pendingMessages.length - 1];
+          if (recent) {
+            toUserId = recent.userId;
+            contextToken = recent.contextToken;
           }
         }
 
@@ -554,12 +712,10 @@ export default function (pi: ExtensionAPI) {
           };
         }
 
-        const currentMsg = pendingMessages.find(m => m.userId === toUserId);
-
         await sendTextMessage(
           toUserId,
           params.text,
-          currentMsg?.contextToken
+          contextToken
         );
 
         return {
@@ -777,66 +933,98 @@ export default function (pi: ExtensionAPI) {
   // 流处理 - 捕获 AI 回复并发送回微信
   // ============================================================================
 
-  pi.on("message_end", async (event, ctx) => {
-    const message = event.message;
-    // 只处理助手消息（AI 回复）
-    if (message.role !== "assistant") {
-      return;
-    }
+  /**
+   * 把 AI 的回复发送给对应的微信用户。
+   */
+  async function deliverReply(pending: PendingMessage, rawText: string, ctx?: any) {
+    if (pending.replied) return;
 
-    // 未登录时不处理消息
-    if (!isConnected || !currentAccount) {
-      return;
-    }
+    const replyText = stripMarker(rawText);
 
-    // 从队列中取出第一条消息（最早发送给 AI 的）
-    const pendingMsg = pendingMessages[0];
-    if (!pendingMsg) {
-      return;
-    }
-
-    // 获取对应的用户信息
-    const replyTo = replyToMap.get(pendingMsg.reqId);
-    if (!replyTo) {
-      pendingMessages.shift(); // 清理队列
-      replyToMap.delete(pendingMsg.reqId);
-      await updateStatus(ctx); // 更新状态栏
-      return;
-    }
-
-    // 提取文本内容
-    let replyText = "";
-    for (const content of message.content) {
-      if (content.type === "text") {
-        replyText += content.text;
+    if (replyText) {
+      pending.replied = true;
+      try {
+        await sendTextMessage(pending.userId, replyText, pending.contextToken);
+        console.log(`[weixinbot] → 已回复 ${pending.userId.slice(0, 8)}...`);
+      } catch (err: any) {
+        console.error(`[weixinbot] → 发送失败: ${err?.message ?? err}`);
+        // 发送失败也标记为已处理，避免重复发送
+        pending.replied = true;
       }
     }
 
-    if (!replyText.trim()) {
-      pendingMessages.shift(); // 清理队列
-      replyToMap.delete(pendingMsg.reqId);
-      await updateStatus(ctx); // 更新状态栏
-      return;
-    }
-
-    const { userId, contextToken } = replyTo;
-
-    try {
-      await sendTextMessage(userId, replyText.trim(), contextToken);
-      console.log(`[weixinbot] → 已发送`);
-    } catch (err: any) {
-      console.error(`[weixinbot] → 发送失败: ${err.message}`);
-    }
-
-    // 清理
-    pendingMessages.shift();
-    replyToMap.delete(pendingMsg.reqId);
-
-    // 更新状态栏显示待处理消息数
+    pending.state = "done";
+    removePending(pending.reqId);
     await updateStatus(ctx);
+  }
 
-    // 继续处理队列中的下一条消息
-    processMessageQueue();
+  /**
+   * agent_end 时把回复送回正确的用户。
+   *
+   * 一次 agent run 里可能包含多个微信用户的消息（steer/followUp 合并），
+   * 所以按 (user, assistant...) 配对路由，而不是只看最后一条消息。
+   */
+  pi.on("agent_end", async (event, ctx) => {
+    if (!isConnected || !currentAccount) return;
+
+    const messages = (event.messages ?? []) as any[];
+    let matched = false;
+
+    for (let i = 0; i < messages.length; i++) {
+      const userMsg = messages[i];
+      if (userMsg?.role !== "user") continue;
+
+      const userText = messageText(userMsg);
+      const match = userText.match(/\[weixinbot\]\s*\[([^\]]+)\]/);
+      if (!match) continue; // 不是微信注入的消息
+
+      const pending = findPending(match[1]);
+      if (!pending || pending.replied) continue;
+      matched = true;
+
+      // 收集该 user 消息之后、下一个 user 消息之前的 assistant 文本
+      const parts: string[] = [];
+      let aborted = false;
+      for (let j = i + 1; j < messages.length; j++) {
+        const m = messages[j];
+        if (m?.role === "user") break;
+        if (m?.role === "assistant") {
+          if (m.stopReason === "aborted" || m.stopReason === "error") aborted = true;
+          const t = messageText(m);
+          if (t) parts.push(t);
+        }
+      }
+
+      const content = parts.join("").trim();
+
+      if (content) {
+        await deliverReply(pending, content, ctx);
+      } else if (!aborted) {
+        // AI 正常结束但没输出内容：标记完成，避免堆积
+        pending.state = "done";
+        removePending(pending.reqId);
+        await updateStatus(ctx);
+      }
+      // aborted/error 时保留 pending，等可能的重试（agent_end 会再次触发）
+    }
+
+    // 兜底：本次 run 没有带标记的 user 消息（例如失败后重试的续跑），
+    // 把回复送给当前等待中的那条消息。
+    if (!matched) {
+      const hasUserMessage = messages.some((m) => m?.role === "user");
+      if (!hasUserMessage) {
+        const pending = currentTarget();
+        if (pending) {
+          let content = "";
+          for (const m of messages) {
+            if (m?.role === "assistant") content += messageText(m);
+          }
+          if (content.trim()) {
+            await deliverReply(pending, content, ctx);
+          }
+        }
+      }
+    }
   });
 
   // ============================================================================
