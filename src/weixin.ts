@@ -19,6 +19,7 @@ import { acquireLock, releaseLock, checkLockStatus, forceReleaseLock } from "./l
 import { setContextToken, getContextToken, restoreContextTokens, clearContextTokens } from "./context-tokens.ts";
 import { startTyping } from "./typing.ts";
 import { downloadMediaFromItems } from "./weixin-media.ts";
+import { isResetCommand, pairReplies, registerNewSessionCommand, textOf } from "pi-bot-kit";
 
 // ============================================================================
 // 常量与类型
@@ -93,17 +94,6 @@ function filterMarkdown(text: string): string {
     .replace(/^#+\s*/gm, "")
     .replace(/^[-*]\s+/gm, "• ")
     .replace(/^\d+\.\s+/gm, "");
-}
-
-/** 提取消息里的文本块 */
-function messageText(message: any): string {
-  if (!message?.content) return "";
-  if (typeof message.content === "string") return message.content;
-  let out = "";
-  for (const block of message.content) {
-    if (block?.type === "text" && typeof block.text === "string") out += block.text;
-  }
-  return out;
 }
 
 // ============================================================================
@@ -218,17 +208,6 @@ export default function (pi: ExtensionAPI) {
    * 这样 agent 忙碌期间到达的后续消息不会被重复发送；
    * 回复由 agent_end 按 user/assistant 配对路由。
    */
-  /**
-   * 会话重置指令（社区约定的一组关键词）。
-   * 命中后清掉该用户的待处理队列并回复确认，不转发给 AI。
-   */
-  const RESET_COMMANDS = ["/new", "/reset", "/clear", "新会话", "重新开始", "清空对话"];
-
-  const isResetCommand = (text: string) => {
-    const t = text.trim().toLowerCase();
-    return RESET_COMMANDS.some((c) => t === c.toLowerCase());
-  };
-
   /** 清掉某用户的待处理消息 */
   function clearPendingForUser(userId: string): number {
     const before = pending.length;
@@ -618,41 +597,33 @@ export default function (pi: ExtensionAPI) {
     if (!isConnected || !currentAccount) return;
 
     const messages = (event.messages ?? []) as any[];
-    let matched = false;
 
-    for (let i = 0; i < messages.length; i++) {
-      if (messages[i]?.role !== "user") continue;
+    // 配对逻辑在 pi-bot-kit（三个平台共用）
+    const replies = pairReplies(messages, (userText) =>
+      userText.match(/\[weixinbot\]\s*\[([^\]]+)\]/)?.[1],
+    );
+    let matched = replies.length > 0;
 
-      const match = messageText(messages[i]).match(/\[weixinbot\]\s*\[([^\]]+)\]/);
-      if (!match) continue; // 不是微信注入的消息
-
-      const message = findPending(match[1]);
+    for (const { id, text } of replies) {
+      const message = findPending(id);
       if (!message || message.replied) continue;
-      matched = true;
+      await deliverReply(message, text, ctx);
+    }
 
-      // 收集该 user 消息之后、下一个 user 消息之前的 assistant 文本
-      const parts: string[] = [];
-      let failed = false;
-      for (let j = i + 1; j < messages.length; j++) {
-        const m = messages[j];
-        if (m?.role === "user") break;
-        if (m?.role === "assistant") {
-          if (m.stopReason === "aborted" || m.stopReason === "error") failed = true;
-          const t = messageText(m);
-          if (t) parts.push(t);
+    // 失败/中止的回合没有文本输出：标记完成或保留等重试
+    if (!matched) {
+      for (const m of messages) {
+        if (m?.role !== "user") continue;
+        const id = textOf(m).match(/\[weixinbot\]\s*\[([^\]]+)\]/)?.[1];
+        const message = id ? findPending(id) : undefined;
+        if (!message || message.replied) continue;
+        const failed = messages.some((a) => a?.role === "assistant" && (a.stopReason === "aborted" || a.stopReason === "error"));
+        if (!failed) {
+          message.state = "done";
+          removePending(message.reqId);
+          await updateStatus(ctx);
         }
       }
-
-      const content = parts.join("").trim();
-      if (content) {
-        await deliverReply(message, content, ctx);
-      } else if (!failed) {
-        // AI 正常结束但没输出内容：标记完成，避免堆积
-        message.state = "done";
-        removePending(message.reqId);
-        await updateStatus(ctx);
-      }
-      // failed 时保留 pending，等可能的重试（agent_end 会再次触发）
     }
 
     // 兜底：续跑（失败重试）的 messages 里没有 user 消息，把回复送给当前等待的那条
@@ -661,7 +632,7 @@ export default function (pi: ExtensionAPI) {
       if (!message) return;
       const content = messages
         .filter((m) => m?.role === "assistant")
-        .map(messageText)
+        .map(textOf)
         .join("");
       if (content.trim()) await deliverReply(message, content, ctx);
     }
@@ -795,18 +766,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.registerCommand("weixin-new", {
-    description: "重置微信会话（新建 pi session，AI 对话上下文清空）",
-    handler: async (_args, ctx) => {
-      await ctx.ui.notify("正在重置会话...", "info");
-      const result = await ctx.newSession({
-        withSession: async (newCtx) => {
-          await newCtx.ui.notify("✅ 会话已重置", "info");
-        },
-      });
-      if (result.cancelled) await ctx.ui.notify("已取消重置", "warning");
-    },
-  });
+  registerNewSessionCommand(pi, "weixin");
 
   // --------------------------------------------------------------------------
   // 生命周期

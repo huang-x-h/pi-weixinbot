@@ -14,7 +14,10 @@
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "kit:local": "node scripts/kit-dep.cjs local",
+    "kit:published": "node scripts/kit-dep.cjs published",
+    "prepublishOnly": "node scripts/kit-dep.cjs published"
   },
   "repository": {
     "type": "git",
@@ -34,6 +37,7 @@
     "typebox": "*"
   },
   "dependencies": {
+    "pi-bot-kit": "file:../pi-bot-kit",
     "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
