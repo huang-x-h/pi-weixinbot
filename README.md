@@ -174,6 +174,20 @@ pi -e ./src/weixin.ts
 | `msg/notifystart` | 启动时通知微信侧机器人上线 |
 | `msg/notifystop` | 关闭时通知微信侧机器人下线 |
 
+### 媒体消息
+
+图片/语音/视频/文件消息会自动从微信 CDN 下载并 AES-128-ECB 解密后落盘到
+`~/.pi/agent/weixin/media/`，路径随消息内容告知 AI（可直接用 read 等工具查看）。
+
+> 语音默认保存为原始 `.silk`。安装 `silk-wasm` 可自动转成 `.wav`
+> （`npm i silk-wasm`），未安装时自动回退。
+
+### 会话重置
+
+- **聊天侧**：发送 `/new`（或 `/reset`、`/clear`、`新会话`、`重新开始`、`清空对话`）
+  会清掉该用户的待处理队列并回复确认，不会转发给 AI
+- **TUI 侧**：`/weixin-new` 命令会新建 pi session，**彻底清空 AI 对话上下文**
+
 1. **扫码登录**：通过微信开放平台的 ilink API 获取二维码并轮询登录状态
 2. **消息接收**：使用长轮询（long-polling）方式从微信服务器获取新消息
 3. **消息发送**：通过 sendMessage API 发送文本消息到微信

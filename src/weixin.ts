@@ -18,6 +18,7 @@ import { fullQRLogin, getLoggedInAccounts, logoutAccount, getStateDir } from "./
 import { acquireLock, releaseLock, checkLockStatus, forceReleaseLock } from "./lock-manager.ts";
 import { setContextToken, getContextToken, restoreContextTokens, clearContextTokens } from "./context-tokens.ts";
 import { startTyping } from "./typing.ts";
+import { downloadMediaFromItems } from "./weixin-media.ts";
 
 // ============================================================================
 // 常量与类型
@@ -217,6 +218,26 @@ export default function (pi: ExtensionAPI) {
    * 这样 agent 忙碌期间到达的后续消息不会被重复发送；
    * 回复由 agent_end 按 user/assistant 配对路由。
    */
+  /**
+   * 会话重置指令（社区约定的一组关键词）。
+   * 命中后清掉该用户的待处理队列并回复确认，不转发给 AI。
+   */
+  const RESET_COMMANDS = ["/new", "/reset", "/clear", "新会话", "重新开始", "清空对话"];
+
+  const isResetCommand = (text: string) => {
+    const t = text.trim().toLowerCase();
+    return RESET_COMMANDS.some((c) => t === c.toLowerCase());
+  };
+
+  /** 清掉某用户的待处理消息 */
+  function clearPendingForUser(userId: string): number {
+    const before = pending.length;
+    for (let i = pending.length - 1; i >= 0; i--) {
+      if (pending[i].userId === userId) pending.splice(i, 1);
+    }
+    return before - pending.length;
+  }
+
   async function processMessageQueue(ctx?: any) {
     if (isProcessing) return;
 
@@ -330,12 +351,12 @@ export default function (pi: ExtensionAPI) {
           const items = msg.item_list ?? [];
           if (!textBody && items.length === 0) continue;
 
-          // 媒体消息没有可读内容，只标注类型
-          const notes: string[] = [];
-          if (items.some((i) => i.type === 2)) notes.push("[收到图片消息]");
-          if (items.some((i) => i.type === 5)) notes.push("[收到视频消息]");
-          if (items.some((i) => i.type === 4)) notes.push("[收到文件消息]");
-          if (items.some((i) => i.type === ITEM_VOICE && !i.voice_item?.text)) notes.push("[收到语音消息，需微信端查看]");
+          // 媒体消息：下载 + AES 解密后落盘，把路径告知 AI
+          const mediaText = await downloadMediaFromItems(items);
+          const notes: string[] = mediaText ? [mediaText] : [];
+          if (!mediaText && items.some((i) => i.type === ITEM_VOICE && !i.voice_item?.text)) {
+            notes.push("[收到语音消息，需微信端查看]");
+          }
 
           const text = textBody ? [textBody, ...notes].join("\n") : notes.join("\n");
           if (!text) continue;
@@ -343,6 +364,21 @@ export default function (pi: ExtensionAPI) {
           // context_token 是回复凭证，必须落盘：pi 重启后仍能回复历史会话
           if (msg.context_token) {
             setContextToken(currentAccount!.accountId, fromUserId, msg.context_token);
+          }
+
+          // 会话重置指令：清掉该用户的待处理队列，不转发给 AI
+          if (isResetCommand(textBody)) {
+            const cleared = clearPendingForUser(fromUserId);
+            try {
+              await sendTextMessage(
+                fromUserId,
+                `✅ 会话已重置${cleared > 0 ? `（清理了 ${cleared} 条待处理消息）` : ""}`,
+                msg.context_token ?? getContextToken(currentAccount!.accountId, fromUserId),
+              );
+            } catch {
+              // 通知失败就算了
+            }
+            continue;
           }
 
           pending.push({
@@ -538,6 +574,43 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
+   * 工具执行进度提示。
+   *
+   * 官方 SDK 有 reply-progress（把 tool 状态实时发出去），这里做保守版：
+   * 工具超过 5 秒还没结束才提示一次，避免刷屏。
+   */
+  const PROGRESS_DELAY_MS = 5000;
+  const progressTimers = new Map<string, NodeJS.Timeout>();
+
+  pi.on("tool_execution_start", (event) => {
+    const target = currentTarget();
+    if (!target) return;
+
+    const timer = setTimeout(async () => {
+      progressTimers.delete(event.toolCallId);
+      try {
+        await sendTextMessage(
+          target.userId,
+          `🔧 正在执行 ${event.toolName}...`,
+          target.contextToken,
+        );
+      } catch {
+        // 进度提示失败无所谓
+      }
+    }, PROGRESS_DELAY_MS);
+
+    progressTimers.set(event.toolCallId, timer);
+  });
+
+  pi.on("tool_execution_end", (event) => {
+    const timer = progressTimers.get(event.toolCallId);
+    if (timer) {
+      clearTimeout(timer);
+      progressTimers.delete(event.toolCallId);
+    }
+  });
+
+  /**
    * 一次 agent run 里可能包含多个微信用户的消息（steer/followUp 合并），
    * 所以按 (user, assistant...) 配对路由，而不是只看最后一条消息。
    */
@@ -719,6 +792,19 @@ export default function (pi: ExtensionAPI) {
 
       await ctx.ui.notify(status, "info");
       await updateStatus(ctx);
+    },
+  });
+
+  pi.registerCommand("weixin-new", {
+    description: "重置微信会话（新建 pi session，AI 对话上下文清空）",
+    handler: async (_args, ctx) => {
+      await ctx.ui.notify("正在重置会话...", "info");
+      const result = await ctx.newSession({
+        withSession: async (newCtx) => {
+          await newCtx.ui.notify("✅ 会话已重置", "info");
+        },
+      });
+      if (result.cancelled) await ctx.ui.notify("已取消重置", "warning");
     },
   });
 

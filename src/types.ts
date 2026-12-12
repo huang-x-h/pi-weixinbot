@@ -14,6 +14,32 @@ export interface TextItem {
 export interface VoiceItem {
   /** 语音转文字结果 */
   text?: string;
+  media?: CDNMedia;
+}
+
+/** CDN 媒体信息（加密下载用） */
+export interface CDNMedia {
+  /** 加密查询参数，拼 CDN 下载 URL 用 */
+  encrypt_query_param?: string;
+  /** AES-128-ECB 密钥（base64） */
+  aes_key?: string;
+  /** 完整下载 URL（服务端返回时优先用） */
+  full_url?: string;
+}
+
+export interface ImageItem {
+  media?: CDNMedia;
+  /** 图片专用密钥（hex 字符串） */
+  aeskey?: string;
+}
+
+export interface FileItem {
+  media?: CDNMedia;
+  file_name?: string;
+}
+
+export interface VideoItem {
+  media?: CDNMedia;
 }
 
 export interface MessageItem {
@@ -22,7 +48,10 @@ export interface MessageItem {
   msg_id?: string;
   ref_msg?: RefMessage;
   text_item?: TextItem;
+  image_item?: ImageItem;
   voice_item?: VoiceItem;
+  file_item?: FileItem;
+  video_item?: VideoItem;
 }
 
 export interface RefMessage {

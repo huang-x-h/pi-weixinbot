@@ -40,6 +40,10 @@ vi.mock("../src/weixin-api.ts", () => ({
   sendMessage: vi.fn(async (params: any) => {
     sentMessages.push({ to: params.to, text: params.text, contextToken: params.contextToken });
   }),
+  getConfig: vi.fn(async () => ({ ret: 0, typing_ticket: "" })),
+  sendTyping: vi.fn(async () => {}),
+  notifyStart: vi.fn(async () => ({ ret: 0 })),
+  notifyStop: vi.fn(async () => ({ ret: 0 })),
   DEFAULT_BASE_URL: "https://ilinkai.weixin.qq.com",
 }));
 
