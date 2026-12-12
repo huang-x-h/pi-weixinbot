@@ -30,15 +30,16 @@
     ]
   },
   "peerDependencies": {
-    "@mariozechner/pi-agent-core": "*",
-    "@mariozechner/pi-ai": "*",
-    "@mariozechner/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
   },
   "dependencies": {
     "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
-    "typescript": "^5.0.0",
+    "@types/node": "^24.10.1",
+    "@types/qrcode-terminal": "^0.12.2",
+    "typescript": "^5.9.3",
     "vitest": "^1.6.1"
   }
 }

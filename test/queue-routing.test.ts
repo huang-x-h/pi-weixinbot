@@ -52,7 +52,7 @@ vi.mock("../src/weixin-auth.ts", () => ({
   getStateDir: () => join(testHome, ".pi", "agent", "weixin"),
 }));
 
-vi.mock("@mariozechner/pi-ai", () => ({
+vi.mock("typebox", () => ({
   Type: new Proxy(
     {},
     {
@@ -65,7 +65,7 @@ vi.mock("@mariozechner/pi-ai", () => ({
   ),
 }));
 
-vi.mock("@mariozechner/pi-coding-agent", () => ({
+vi.mock("@earendil-works/pi-coding-agent", () => ({
   Type: new Proxy(
     {},
     {
