@@ -196,6 +196,8 @@ pi-weixinbot/
 │   ├── weixin-auth.ts   # 扫码登录 / 账户存储
 │   ├── lock-manager.ts  # session 排他锁
 │   └── types.ts         # 类型定义
+│
+│   注：媒体上传（getuploadurl）与打字状态（sendtyping）尚未实现，未包含在内。
 ├── test/              # vitest 回归测试
 └── README.md
 ```
