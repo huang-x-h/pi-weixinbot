@@ -1,168 +1,88 @@
 /**
- * Session 排他锁管理器
- * 确保同一时间只有一个 pi session 可以连接微信
+ * Session 排他锁：同一时间只有一个 pi session 可以连接微信，防止消息重复处理。
+ *
+ * 锁有效性 = 持有进程仍存活 && 心跳未超时。进程崩溃后其他 session 可自动抢占。
  */
 
-import { readFile, writeFile, unlink, stat } from "node:fs/promises";
+import { readFile, writeFile, unlink } from "node:fs/promises";
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getStateDir } from "./weixin-auth.ts";
 
-// 锁文件路径
-function getLockFilePath(): string {
-  return join(getStateDir(), "session.lock");
-}
+const LOCK_HEARTBEAT_INTERVAL_MS = 10_000;
+const LOCK_TIMEOUT_MS = 30_000;
 
-// 锁数据结构
 interface LockData {
   pid: number;
   sessionId: string;
-  timestamp: number;      // 创建时间
-  lastHeartbeat: number;  // 最后心跳时间
-  accountId?: string;     // 当前连接的微信账户
+  timestamp: number;
+  lastHeartbeat: number;
+  accountId?: string;
 }
 
-// 锁配置
-const LOCK_HEARTBEAT_INTERVAL_MS = 10000;  // 心跳间隔：10秒
-const LOCK_TIMEOUT_MS = 30000;              // 锁超时：30秒
+const lockPath = () => join(getStateDir(), "session.lock");
 
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let currentSessionId: string | null = null;
 
-/**
- * 检查进程是否存在（跨平台）
- */
+async function readLockFile(): Promise<LockData | null> {
+  try {
+    return JSON.parse(await readFile(lockPath(), "utf-8")) as LockData;
+  } catch {
+    return null;
+  }
+}
+
+const writeLockFile = (data: LockData) => writeFile(lockPath(), JSON.stringify(data, null, 2), "utf-8");
+
+async function removeLockFile(): Promise<void> {
+  try {
+    await unlink(lockPath());
+  } catch {
+    // 已被其他进程删除
+  }
+}
+
 function isProcessRunning(pid: number): boolean {
   try {
-    // Node.js 的 process.kill(0) 可以检查进程是否存在
-    // 不会实际发送信号，只是检查权限和进程存在性
-    process.kill(pid, 0);
+    process.kill(pid, 0); // 只探测，不发信号
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * 读取锁文件
- */
-async function readLockFile(): Promise<LockData | null> {
-  try {
-    const content = await readFile(getLockFilePath(), "utf-8");
-    return JSON.parse(content) as LockData;
-  } catch {
-    return null;
-  }
-}
+const isAlive = (lock: LockData) =>
+  isProcessRunning(lock.pid) && Date.now() - lock.lastHeartbeat < LOCK_TIMEOUT_MS;
 
 /**
- * 写入锁文件
+ * 注册进程退出时的锁清理。
+ *
+ * 只监听 exit，且只注册一次：
+ * - 不监听 SIGINT/SIGTERM：那是 pi 自己要处理的，扩展劫持信号后直接 exit
+ *   会绕过 pi 的 session 落盘与 session_shutdown
+ * - exit 回调里只能做同步操作，所以用 unlinkSync
  */
-async function writeLockFile(data: LockData): Promise<void> {
-  const lockPath = getLockFilePath();
-  await writeFile(lockPath, JSON.stringify(data, null, 2), "utf-8");
-}
-
-/**
- * 删除锁文件
- */
-async function removeLockFile(): Promise<void> {
-  try {
-    await unlink(getLockFilePath());
-  } catch {
-    // 忽略删除失败（可能已被其他进程删除）
-  }
-}
-
-/**
- * 尝试获取锁
- * @param sessionId 当前 session 的 ID
- * @returns 锁信息（成功）或 null（失败）
- */
-export async function acquireLock(sessionId: string, accountId?: string): Promise<{ success: boolean; message: string; existingSession?: LockData }> {
-  const now = Date.now();
-  const existingLock = await readLockFile();
-
-  // 检查是否存在有效锁
-  if (existingLock) {
-    const isOwner = existingLock.sessionId === sessionId;
-    const pidRunning = isProcessRunning(existingLock.pid);
-    const notExpired = now - existingLock.lastHeartbeat < LOCK_TIMEOUT_MS;
-
-    // 如果锁属于自己，更新心跳即可
-    if (isOwner) {
-      existingLock.lastHeartbeat = now;
-      existingLock.timestamp = now;
-      if (accountId) existingLock.accountId = accountId;
-      await writeLockFile(existingLock);
-      currentSessionId = sessionId;
-      startHeartbeat(sessionId, accountId);
-      return { success: true, message: "锁已更新（当前 session）" };
+let exitCleanupRegistered = false;
+function registerExitCleanup(sessionId: string) {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once("exit", () => {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath(), "utf-8")) as LockData;
+      if (lock.sessionId === sessionId) unlinkSync(lockPath());
+    } catch {
+      // 锁文件不存在或无法读取
     }
-
-    // 如果锁属于其他进程且有效，获取失败
-    if (pidRunning && notExpired) {
-      return {
-        success: false,
-        message: `微信已被其他 session 占用 (PID: ${existingLock.pid}, Session: ${existingLock.sessionId.slice(0, 8)}...)`,
-        existingSession: existingLock,
-      };
-    }
-
-    // 锁已失效（进程不存在或心跳超时），强制抢占
-    console.log(`[weixinbot-lock] 检测到失效锁，强制抢占 (PID: ${existingLock.pid} 不存在或已超时)`);
-  }
-
-  // 创建新锁
-  const newLock: LockData = {
-    pid: process.pid,
-    sessionId,
-    timestamp: now,
-    lastHeartbeat: now,
-    accountId,
-  };
-
-  await writeLockFile(newLock);
-  currentSessionId = sessionId;
-  startHeartbeat(sessionId, accountId);
-
-  return { success: true, message: "成功获取锁" };
+  });
 }
 
-/**
- * 释放锁
- */
-export async function releaseLock(sessionId?: string): Promise<void> {
-  // 停止心跳
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
-  }
-
-  // 检查当前锁是否属于自己
-  const existingLock = await readLockFile();
-  if (existingLock && (existingLock.sessionId === sessionId || existingLock.sessionId === currentSessionId)) {
-    await removeLockFile();
-    console.log(`[weixinbot-lock] 锁已释放 (Session: ${existingLock.sessionId.slice(0, 8)}...)`);
-  }
-
-  currentSessionId = null;
-}
-
-/**
- * 启动心跳定时器
- */
 function startHeartbeat(sessionId: string, accountId?: string): void {
-  // 清除旧定时器
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-  }
-
-  // 启动新定时器
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(async () => {
     try {
       const lock = await readLockFile();
-      if (lock && lock.sessionId === sessionId) {
+      if (lock?.sessionId === sessionId) {
         lock.lastHeartbeat = Date.now();
         if (accountId) lock.accountId = accountId;
         await writeLockFile(lock);
@@ -171,82 +91,78 @@ function startHeartbeat(sessionId: string, accountId?: string): void {
       console.error(`[weixinbot-lock] 心跳更新失败:`, err);
     }
   }, LOCK_HEARTBEAT_INTERVAL_MS);
-
   registerExitCleanup(sessionId);
 }
 
-/**
- * 注册进程退出时的锁清理。
- *
- * 只在“退出”这一种场景注册，且只注册一次：
- * - 不监听 SIGINT/SIGTERM：那是 pi 自己要处理的，扩展不应劫持信号后直接 exit
- *   （否则 pi 的 session 不会落盘、session_shutdown 也不会触发）
- * - exit 回调里只能做同步操作，所以这里用 unlinkSync 删锁文件
- */
-let exitCleanupRegistered = false;
-function registerExitCleanup(sessionId: string) {
-  if (exitCleanupRegistered) return;
-  exitCleanupRegistered = true;
-
-  process.once("exit", () => {
-    try {
-      const raw = readFileSync(getLockFilePath(), "utf-8");
-      const lock = JSON.parse(raw) as LockData;
-      if (lock.sessionId === sessionId) {
-        unlinkSync(getLockFilePath());
-      }
-    } catch {
-      // 锁文件不存在或无法读取，忽略
-    }
-  });
+function stopHeartbeat(): void {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
 }
 
-/**
- * 检查锁状态
- */
+/** 尝试获取锁。锁属于自己时刷新心跳；属于失效进程时强制抢占。 */
+export async function acquireLock(
+  sessionId: string,
+  accountId?: string,
+): Promise<{ success: boolean; message: string; existingSession?: LockData }> {
+  const now = Date.now();
+  const existing = await readLockFile();
+
+  if (existing && existing.sessionId !== sessionId && isAlive(existing)) {
+    return {
+      success: false,
+      message: `微信已被其他 session 占用 (PID: ${existing.pid}, Session: ${existing.sessionId.slice(0, 8)}...)`,
+      existingSession: existing,
+    };
+  }
+
+  if (existing && existing.sessionId !== sessionId) {
+    console.log(`[weixinbot-lock] 检测到失效锁，强制抢占 (PID: ${existing.pid} 不存在或已超时)`);
+  }
+
+  await writeLockFile({
+    pid: process.pid,
+    sessionId,
+    timestamp: now,
+    lastHeartbeat: now,
+    accountId,
+  });
+  currentSessionId = sessionId;
+  startHeartbeat(sessionId, accountId);
+
+  return { success: true, message: "成功获取锁" };
+}
+
+/** 释放锁（仅当锁属于自己时） */
+export async function releaseLock(sessionId?: string): Promise<void> {
+  stopHeartbeat();
+  const existing = await readLockFile();
+  if (existing && (existing.sessionId === sessionId || existing.sessionId === currentSessionId)) {
+    await removeLockFile();
+    console.log(`[weixinbot-lock] 锁已释放 (Session: ${existing.sessionId.slice(0, 8)}...)`);
+  }
+  currentSessionId = null;
+}
+
 export async function checkLockStatus(): Promise<{
   locked: boolean;
   ownedByMe: boolean;
   session?: LockData;
 }> {
   const lock = await readLockFile();
-
-  if (!lock) {
-    return { locked: false, ownedByMe: false };
-  }
-
-  const pidRunning = isProcessRunning(lock.pid);
-  const notExpired = Date.now() - lock.lastHeartbeat < LOCK_TIMEOUT_MS;
-  const isValid = pidRunning && notExpired;
-  const ownedByMe = lock.sessionId === currentSessionId;
-
-  return {
-    locked: isValid,
-    ownedByMe,
-    session: lock,
-  };
+  if (!lock) return { locked: false, ownedByMe: false };
+  return { locked: isAlive(lock), ownedByMe: lock.sessionId === currentSessionId, session: lock };
 }
 
-/**
- * 强制释放锁（谨慎使用）
- */
+/** 强制释放锁（会中断其他 session 的连接，谨慎使用） */
 export async function forceReleaseLock(): Promise<boolean> {
   try {
     await removeLockFile();
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
+    stopHeartbeat();
     currentSessionId = null;
     return true;
   } catch {
     return false;
   }
-}
-
-/**
- * 获取当前 session ID
- */
-export function getCurrentSessionId(): string | null {
-  return currentSessionId;
 }
