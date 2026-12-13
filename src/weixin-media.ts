@@ -51,6 +51,16 @@ function parseAesKey(aesKeyBase64: string): Buffer {
 const buildDownloadUrl = (encryptQueryParam: string, cdnBaseUrl: string) =>
   `${cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam)}`;
 
+/**
+ * 解密已下载的 CDN 数据（导出以便自检做往返验证）。
+ *
+ * @param ciphertext CDN 原始密文
+ * @param aesKeyBase64 AES 密钥（base64，支持两种编码，见 parseAesKey）
+ */
+export function decryptMediaBuffer(ciphertext: Buffer, aesKeyBase64: string): Buffer {
+  return decryptAesEcb(ciphertext, parseAesKey(aesKeyBase64));
+}
+
 /** 下载并解密 CDN 媒体 */
 async function downloadAndDecrypt(params: {
   encryptQueryParam?: string;

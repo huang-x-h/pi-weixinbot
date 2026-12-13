@@ -10,7 +10,10 @@ import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { generate as generateQrCode } from "qrcode-terminal";
+// qrcode-terminal 是 CommonJS 包，named import 只在 jiti 下能用，
+// 原生 ESM（node --experimental-strip-types 等）会直接抛错。
+import qrcodeTerminal from "qrcode-terminal";
+const { generate: generateQrCode } = qrcodeTerminal;
 
 import { getUpdates, sendMessage as sendWeixinMessage, notifyStart, notifyStop, DEFAULT_BASE_URL } from "./weixin-api.ts";
 import type { WeixinMessage, WeixinAccountData } from "./types.ts";
@@ -19,7 +22,7 @@ import { acquireLock, releaseLock, checkLockStatus, forceReleaseLock } from "./l
 import { setContextToken, getContextToken, restoreContextTokens, clearContextTokens } from "./context-tokens.ts";
 import { startTyping } from "./typing.ts";
 import { downloadMediaFromItems } from "./weixin-media.ts";
-import { isResetCommand, pairReplies, registerNewSessionCommand, textOf } from "pi-bot-kit";
+import { isResetCommand, pairReplies, registerNewSessionCommand, textOf } from "./bot-support.ts";
 
 // ============================================================================
 // 常量与类型
@@ -302,9 +305,12 @@ export default function (pi: ExtensionAPI) {
           timeoutMs: 35000,
         });
 
-        if (typeof resp.ret === "number" && resp.ret !== 0) {
-          console.log(`[weixinbot] getUpdates: ret=${resp.ret}, errcode=${resp.errcode}`);
-          if (resp.errcode === -14) {
+        // Session 失效的两种表现：errcode=-14，或 errmsg 含 "session timeout"
+        const sessionExpired =
+          resp.errcode === -14 || /session timeout|token expired/i.test(resp.errmsg ?? "");
+        if (sessionExpired || (typeof resp.ret === "number" && resp.ret !== 0)) {
+          console.log(`[weixinbot] getUpdates: ret=${resp.ret}, errcode=${resp.errcode}, errmsg=${resp.errmsg}`);
+          if (sessionExpired) {
             console.log(`[weixinbot] ⚠️ Session 过期`);
             isConnected = false;
             pi.sendMessage(
@@ -598,7 +604,7 @@ export default function (pi: ExtensionAPI) {
 
     const messages = (event.messages ?? []) as any[];
 
-    // 配对逻辑在 pi-bot-kit（三个平台共用）
+    // 按用户消息配对回复。
     const replies = pairReplies(messages, (userText) =>
       userText.match(/\[weixinbot\]\s*\[([^\]]+)\]/)?.[1],
     );
