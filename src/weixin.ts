@@ -21,6 +21,7 @@ import { fullQRLogin, getLoggedInAccounts, logoutAccount, getStateDir } from "./
 import { acquireLock, releaseLock, checkLockStatus, forceReleaseLock } from "./lock-manager.ts";
 import { setContextToken, getContextToken, restoreContextTokens, clearContextTokens } from "./context-tokens.ts";
 import { startTyping } from "./typing.ts";
+import { loadInbox, saveInbox } from "./inbox-store.ts";
 import { downloadMediaFromItems } from "./weixin-media.ts";
 import { isResetCommand, pairReplies, registerNewSessionCommand, textOf } from "./bot-support.ts";
 
@@ -50,6 +51,9 @@ interface PendingMessage {
   state: "queued" | "sent" | "done";
   /** 是否已回复（防止重复回复） */
   replied: boolean;
+  /** 回复发送失败时保留完整结果，供人工排查 */
+  failedReply?: string;
+  repliedByTool?: boolean;
   createdAt: number;
   attempts: number;
 }
@@ -110,6 +114,11 @@ export default function (pi: ExtensionAPI) {
   let monitorAbort: AbortController | null = null;
 
   const pending: PendingMessage[] = [];
+  let inboxCursor = "";
+  const persistInbox = (accountId = currentAccount?.accountId) => {
+    if (accountId) saveInbox(accountId, { cursor: inboxCursor, pending });
+  };
+  const typingStops = new Map<string, () => Promise<void>>();
   let isProcessing = false;
 
   // --------------------------------------------------------------------------
@@ -169,7 +178,7 @@ export default function (pi: ExtensionAPI) {
   // 发送
   // --------------------------------------------------------------------------
 
-  async function sendTextMessage(to: string, text: string, contextToken?: string): Promise<void> {
+  async function sendTextMessage(to: string, text: string, contextToken?: string, clientId = generateClientId()): Promise<void> {
     if (!currentAccount?.token) throw new Error("未登录微信，请先登录");
     // 没有显式传 context_token 时回退到持久化的凭证（重启后仍可回复历史会话）
     const token = contextToken ?? (currentAccount ? getContextToken(currentAccount.accountId, to) : undefined);
@@ -178,7 +187,7 @@ export default function (pi: ExtensionAPI) {
       token: currentAccount.token,
       to,
       text: filterMarkdown(text),
-      clientId: generateClientId(),
+      clientId,
       contextToken: token,
     });
   }
@@ -191,16 +200,25 @@ export default function (pi: ExtensionAPI) {
 
   function removePending(reqId: string) {
     const idx = pending.findIndex((m) => m.reqId === reqId);
-    if (idx !== -1) pending.splice(idx, 1);
+    const [removed] = idx === -1 ? [] : pending.splice(idx, 1);
+    if (removed) {
+      try { persistInbox(); } catch (err) {
+        pending.splice(idx, 0, removed);
+        console.error("[weixinbot] 收件箱保存失败，保留消息:", err);
+      }
+    }
+    const stop = typingStops.get(reqId);
+    typingStops.delete(reqId);
+    if (stop) void stop();
   }
 
   /** 当前正在等待 AI 回复的消息；手动发送和 agent_end 兜底路由都用它 */
-  const currentTarget = () => pending.find((m) => m.state === "sent" && !m.replied);
+  const currentTarget = () => pending.find((m) => m.state === "sent" && !m.replied && !m.failedReply);
 
   function cleanupPending() {
     const now = Date.now();
     for (let i = pending.length - 1; i >= 0; i--) {
-      if (now - pending[i].createdAt > PENDING_TTL_MS) pending.splice(i, 1);
+      if (!pending[i].failedReply && now - pending[i].createdAt > PENDING_TTL_MS) removePending(pending[i].reqId);
     }
   }
 
@@ -215,7 +233,7 @@ export default function (pi: ExtensionAPI) {
   function clearPendingForUser(userId: string): number {
     const before = pending.length;
     for (let i = pending.length - 1; i >= 0; i--) {
-      if (pending[i].userId === userId) pending.splice(i, 1);
+      if (pending[i].userId === userId) removePending(pending[i].reqId);
     }
     return before - pending.length;
   }
@@ -242,6 +260,12 @@ export default function (pi: ExtensionAPI) {
       userId: message.userId,
       contextToken: message.contextToken,
     });
+    if (!findPending(message.reqId) || !isConnected) {
+      await stopTyping();
+      isProcessing = false;
+      return processMessageQueue(ctx);
+    }
+    typingStops.set(message.reqId, stopTyping);
 
     try {
       await pi.sendUserMessage([{ type: "text", text: `${MARKER} [${message.reqId}]\n${message.text}` }], {
@@ -257,6 +281,7 @@ export default function (pi: ExtensionAPI) {
         message.attempts++;
         message.state = "queued";
         isProcessing = false;
+        typingStops.delete(message.reqId);
         await stopTyping();
         setTimeout(() => processMessageQueue(ctx), 500);
         return;
@@ -264,7 +289,6 @@ export default function (pi: ExtensionAPI) {
 
       removePending(message.reqId);
       isProcessing = false;
-      await stopTyping();
       try {
         await sendTextMessage(message.userId, `⚠️ 处理消息失败：${reason}`, message.contextToken);
       } catch {
@@ -290,9 +314,10 @@ export default function (pi: ExtensionAPI) {
 
     monitorAbort?.abort();
     const signal = (monitorAbort = new AbortController()).signal;
-    let syncBuf = "";
+    let syncBuf = inboxCursor;
 
     console.log(`[weixinbot] 启动监控`);
+    void processMessageQueue();
 
     async function poll() {
       if (signal.aborted) return;
@@ -313,6 +338,9 @@ export default function (pi: ExtensionAPI) {
           if (sessionExpired) {
             console.log(`[weixinbot] ⚠️ Session 过期`);
             isConnected = false;
+            stopMonitor();
+            await saveConfig({}); // 保留账户记录，但下次登录不再复用已失效 token
+            await releaseLock(SESSION_ID);
             pi.sendMessage(
               {
                 customType: "weixinbot-status",
@@ -324,8 +352,6 @@ export default function (pi: ExtensionAPI) {
             return;
           }
         }
-
-        if (resp.get_updates_buf) syncBuf = resp.get_updates_buf;
 
         for (const msg of resp.msgs ?? []) {
           if (msg.message_type === 2) continue; // 自己发的消息
@@ -379,6 +405,18 @@ export default function (pi: ExtensionAPI) {
           });
         }
 
+        // Persist inbox and cursor together before dispatching to the agent.
+        inboxCursor = resp.get_updates_buf || syncBuf;
+        try {
+          persistInbox();
+          syncBuf = inboxCursor;
+        } catch (err) {
+          isConnected = false;
+          stopMonitor();
+          pi.sendMessage({ customType: "weixinbot-status", content: "⚠️ 微信收件箱保存失败，已停止接收以避免丢失消息。", display: true }, { triggerTurn: false });
+          console.error("[weixinbot] 收件箱保存失败:", err);
+          return;
+        }
         processMessageQueue();
       } catch (err) {
         console.error(`[weixinbot] getUpdates 异常: ${err}`);
@@ -395,6 +433,10 @@ export default function (pi: ExtensionAPI) {
     if (!monitorAbort) return;
     monitorAbort.abort();
     monitorAbort = null;
+    for (const [id, stop] of typingStops) {
+      typingStops.delete(id);
+      void stop();
+    }
     console.log(`[weixinbot] 监控停止`);
   }
 
@@ -455,6 +497,22 @@ export default function (pi: ExtensionAPI) {
       await updateStatus(ctx);
       return false;
     }
+    try {
+      const inbox = loadInbox<PendingMessage>(account.accountId);
+      const restored = inbox.pending.filter(m => !m.repliedByTool).map((m) => ({
+        ...m,
+        // Interrupted dispatch may be replayed; failed replies are retained for manual recovery.
+        state: m.failedReply ? "sent" as const : "queued" as const,
+        replied: false,
+      }));
+      pending.splice(0, pending.length, ...restored);
+      inboxCursor = inbox.cursor;
+      persistInbox(account.accountId);
+    } catch (err) {
+      await releaseLock(SESSION_ID);
+      console.error("[weixinbot] 收件箱读取失败:", err);
+      return false;
+    }
     currentAccount = account;
     isConnected = true;
     // 恢复历史 context_token：重启后仍能回复之前发过消息的会话
@@ -469,12 +527,12 @@ export default function (pi: ExtensionAPI) {
     return true;
   }
 
-  async function performLogin(ctx?: any): Promise<boolean> {
+  async function performLogin(ctx?: any, forceQR = false): Promise<boolean> {
     try {
       // 优先用缓存的 token，无需扫码
       const { lastAccountId } = await loadConfig();
       const saved = lastAccountId ? getLoggedInAccounts().find((a) => a.accountId === lastAccountId) : undefined;
-      if (saved?.token) {
+      if (!forceQR && saved?.token) {
         if (await takeOver(saved, ctx)) {
           ctx?.hasUI && (await ctx.ui.notify(`[weixinbot] 微信已连接（从缓存加载）`, "info"));
           return true;
@@ -541,15 +599,39 @@ export default function (pi: ExtensionAPI) {
   /** 把 AI 的回复发给对应的微信用户 */
   async function deliverReply(message: PendingMessage, rawText: string, ctx?: any) {
     if (message.replied) return;
-    message.replied = true;
+    if (message.repliedByTool) {
+      message.state = "done";
+      removePending(message.reqId);
+      await updateStatus(ctx);
+      return;
+    }
+    message.replied = true; // 防止并发重复发送
 
     const replyText = rawText.replace(/\[weixinbot\]\s*\[[^\]]*\]/g, "").trim();
     if (replyText) {
-      try {
-        await sendTextMessage(message.userId, replyText, message.contextToken);
-        console.log(`[weixinbot] → 已回复 ${message.userId.slice(0, 8)}...`);
-      } catch (err: any) {
-        console.error(`[weixinbot] → 发送失败: ${err?.message ?? err}`);
+      const clientId = generateClientId();
+      let delivered = false;
+      for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt++) {
+        try {
+          await sendTextMessage(message.userId, replyText, message.contextToken, clientId);
+          delivered = true;
+          console.log(`[weixinbot] → 已回复 ${message.userId.slice(0, 8)}...`);
+          break;
+        } catch (err: any) {
+          console.error(`[weixinbot] → 发送失败 (${attempt + 1}/${MAX_SEND_ATTEMPTS}): ${err?.message ?? err}`);
+          if (attempt + 1 < MAX_SEND_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+        }
+      }
+      if (!delivered) {
+        message.failedReply = replyText;
+        message.replied = false;
+        try { persistInbox(); } catch (err) { console.error("[weixinbot] 失败回复保存失败:", err); }
+        const stop = typingStops.get(message.reqId);
+        typingStops.delete(message.reqId);
+        if (stop) await stop();
+        pi.sendMessage({ customType: "weixinbot-status", content: "⚠️ 微信回复发送失败，结果暂保留在当前会话，请检查连接。", display: true }, { triggerTurn: false });
+        await updateStatus(ctx);
+        return;
       }
     }
 
@@ -651,23 +733,48 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "weixin_send",
     label: "Weixin Send",
-    description: "发送文本消息给微信用户",
+    description: "发送文本消息；默认完整最终结果，中间进度设置 final=false",
     parameters: Type.Object({
       text: Type.String({ description: "要发送的文本内容" }),
       to: Type.Optional(Type.String({ description: "接收者用户 ID（可选，默认发送给当前对话用户）" })),
+      reqId: Type.Optional(Type.String({ description: "原始请求 ID；多个请求时须指定" })),
+      final: Type.Optional(Type.Boolean({ description: "是否为完整最终结果，默认 true" })),
     }),
     async execute(_id, params) {
       try {
         // 接收者优先级：显式指定 > 当前正在处理的消息 > 最近一条
-        const target = currentTarget() ?? pending[pending.length - 1];
+        const active = pending.filter(m => m.state === "sent" && !m.replied && !m.failedReply);
+        if (!params.reqId && !params.to && active.length > 1) return toolResult("存在多个待处理请求，请指定 reqId", true);
+        const target = params.reqId ? findPending(params.reqId) : currentTarget();
+        if (params.reqId && !target) return toolResult("错误：请求不存在或已结束", true);
+        if (target && params.to && target.userId !== params.to && params.reqId) return toolResult("错误：请求与接收者不匹配", true);
         const toUserId = params.to ?? target?.userId;
         if (!toUserId) return toolResult("错误：无法确定接收者，请指定 'to' 参数", true);
+        if (target?.repliedByTool && target.userId === toUserId) return toolResult("该请求已发送最终结果", true);
 
-        await sendTextMessage(toUserId, params.text, params.to ? undefined : target?.contextToken);
-        return toolResult(`消息已发送给 ${toUserId.slice(0, 8)}...`);
+        await sendTextMessage(toUserId, params.text, target?.userId === toUserId ? target.contextToken : undefined);
+        if (target?.userId === toUserId && params.final !== false) {
+          target.repliedByTool = true;
+          try { persistInbox(); } catch (err) { console.error("[weixinbot] 回复状态保存失败:", err); }
+        }
+        return toolResult(params.final === false ? "中间消息已发送，仍需输出完整最终结果" : `最终结果已发送给 ${toUserId.slice(0, 8)}...`);
       } catch (err: any) {
         return toolResult(`发送失败: ${err.message}`, true);
       }
+    },
+  });
+
+  pi.registerTool({
+    name: "weixin_retry_reply",
+    label: "Weixin Retry Reply",
+    description: "重试之前发送失败的微信回复；需要明确指定请求 ID",
+    parameters: Type.Object({ reqId: Type.String({ description: "失败回复的请求 ID，可从 weixin_status 获取" }) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const message = findPending(params.reqId);
+      if (!message?.failedReply) return toolResult("未找到该失败回复", true);
+      if (!isConnected || currentAccount?.accountId !== message.accountId) return toolResult("对应微信账号未连接", true);
+      await deliverReply(message, message.failedReply, ctx);
+      return findPending(params.reqId) ? toolResult("回复仍未发送成功", true) : toolResult("微信接口已接受回复");
     },
   });
 
@@ -687,6 +794,8 @@ export default function (pi: ExtensionAPI) {
         text += `\n  - ${acc.accountId.slice(0, 12)}...${current}${acc.name ? ` (${acc.name})` : ""}`;
       }
       text += `\n\n- 当前连接: ${isConnected ? "已连接" : "未连接"}\n- ${lockStatusLine(lock, true)}`;
+      const failed = pending.filter(m => m.failedReply);
+      if (failed.length) text += `\n- 发送失败待重试: ${failed.map(m => m.reqId).join(", ")}`;
 
       return { content: [{ type: "text" as const, text }], details: { lockStatus: lock } };
     },
@@ -697,9 +806,9 @@ export default function (pi: ExtensionAPI) {
     label: "Weixin Force Unlock",
     description: "强制释放微信 session 锁（谨慎使用！会中断其他 session 的连接）",
     parameters: Type.Object({}),
-    async execute(_id, _params, _signal, _onUpdate, ctx) {
+    async execute(_id, _params) {
       const lock = await checkLockStatus();
-      if (!lock.locked) return toolResult("当前没有锁，无需释放");
+      if (!lock.session && !lock.locked) return toolResult("当前没有可读取的锁；如锁文件损坏，请在确认无其他连接后手动处理", true);
 
       if (lock.ownedByMe) {
         await releaseLock(SESSION_ID);
@@ -717,10 +826,10 @@ export default function (pi: ExtensionAPI) {
     name: "weixin_login",
     label: "Weixin Login",
     description: "通过扫码登录微信（请使用手机微信扫描二维码）",
-    parameters: Type.Object({}),
-    async execute(_id, _params, _signal, _onUpdate, ctx) {
+    parameters: Type.Object({ forceQR: Type.Optional(Type.Boolean({ description: "强制重新扫码，不删除已有账号记录" })) }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       ctx.hasUI && (await ctx.ui.notify("正在启动微信登录...", "info"));
-      const ok = await performLogin(ctx);
+      const ok = await performLogin(ctx, params.forceQR);
       if (ctx.hasUI) await ctx.ui.notify(ok ? "微信登录成功！" : "微信登录失败", ok ? "info" : "error");
       return ok ? toolResult("✅ 微信登录成功！消息监控已启动。") : toolResult("❌ 微信登录失败，请重试。", true);
     },
@@ -746,10 +855,10 @@ export default function (pi: ExtensionAPI) {
   // --------------------------------------------------------------------------
 
   pi.registerCommand("weixin-login", {
-    description: "微信扫码登录",
-    handler: async (_args, ctx) => {
+    description: "微信登录；使用 --qr 强制重新扫码",
+    handler: async (args, ctx) => {
       await ctx.ui.notify("正在启动微信登录...", "info");
-      const ok = await performLogin(ctx);
+      const ok = await performLogin(ctx, args.trim() === "--qr");
       await ctx.ui.notify(ok ? "微信登录成功！" : "微信登录失败", ok ? "info" : "error");
     },
   });

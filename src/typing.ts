@@ -34,7 +34,7 @@ async function getTicket(params: {
   const now = Date.now();
   const entry = tickets.get(key);
 
-  if (entry?.ticket) return entry.ticket;
+  if (entry?.ticket && now < entry.nextFetchAt) return entry.ticket;
   if (entry && now < entry.nextFetchAt) return ""; // 退避中，不重复请求
 
   try {
@@ -47,7 +47,7 @@ async function getTicket(params: {
     if (resp.ret === 0) {
       tickets.set(key, {
         ticket: resp.typing_ticket ?? "",
-        nextFetchAt: now + Math.random() * TTL_MS,
+        nextFetchAt: now + TTL_MS,
         retryDelayMs: INITIAL_RETRY_MS,
       });
       return resp.typing_ticket ?? "";
@@ -91,16 +91,20 @@ export async function startTyping(params: {
 
   await send(1);
 
-  // AI 处理期间每 5 秒续一次，避免指示自动消失
-  const keepalive = setInterval(() => void send(1), 5_000);
+  // 串行续期，结束时等待在途续期，确保取消是最后一个请求。
+  let inflight: Promise<void> | undefined;
+  let stopped = false;
+  const keepalive = setInterval(() => {
+    if (!stopped && !inflight) {
+      inflight = send(1).finally(() => { inflight = undefined; });
+    }
+  }, 5_000);
 
   return async () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(keepalive);
+    await inflight;
     await send(2);
   };
-}
-
-/** 清除某用户的 ticket 缓存（登出时调用） */
-export function clearTypingTicket(userId: string): void {
-  tickets.delete(userId);
 }

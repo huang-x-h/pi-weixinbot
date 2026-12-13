@@ -26,6 +26,8 @@ vi.mock("node:os", async () => {
 
 const injectedMsgs: any[] = [];
 const sentMessages: Array<{ to: string; text: string; contextToken?: string }> = [];
+const typingStatuses: number[] = [];
+let sendFailures = 0;
 
 vi.mock("../src/weixin-api.ts", () => ({
   getUpdates: vi.fn(async (params: any) => {
@@ -38,10 +40,11 @@ vi.mock("../src/weixin-api.ts", () => ({
     return { ret: 0, msgs: [], get_updates_buf: params.get_updates_buf };
   }),
   sendMessage: vi.fn(async (params: any) => {
+    if (sendFailures > 0) { sendFailures--; throw new Error("network failed"); }
     sentMessages.push({ to: params.to, text: params.text, contextToken: params.contextToken });
   }),
-  getConfig: vi.fn(async () => ({ ret: 0, typing_ticket: "" })),
-  sendTyping: vi.fn(async () => {}),
+  getConfig: vi.fn(async () => ({ ret: 0, typing_ticket: "test-ticket" })),
+  sendTyping: vi.fn(async (params: any) => { typingStatuses.push(params.status); }),
   notifyStart: vi.fn(async () => ({ ret: 0 })),
   notifyStop: vi.fn(async () => ({ ret: 0 })),
   DEFAULT_BASE_URL: "https://ilinkai.weixin.qq.com",
@@ -185,6 +188,8 @@ beforeEach(async () => {
 
   injectedMsgs.length = 0;
   sentMessages.length = 0;
+  typingStatuses.length = 0;
+  sendFailures = 0;
   sentToAI.length = 0;
   pendingRuns.length = 0;
   respondMode = "auto";
@@ -212,6 +217,45 @@ async function startBot() {
 // ---------------------------------------------------------------------------
 
 describe("微信消息队列", () => {
+  it("重启不重新执行已由工具发送最终结果的请求", async () => {
+    const { saveInbox } = await import("../src/inbox-store.ts");
+    saveInbox("acct@test", { cursor: "cursor", pending: [{ reqId: "req-old", text: "执行操作", accountId: "acct@test", userId: "userA", state: "sent", replied: false, repliedByTool: true, createdAt: Date.now(), attempts: 0 }] });
+    await startBot();
+    await flush();
+    expect(sentToAI).toHaveLength(0);
+  });
+
+  it("回复完成后停止正在输入状态", async () => {
+    await startBot();
+    injectedMsgs.push(makeWeixinMessage("userA", "你好", "context"));
+    await flush();
+    expect(sentMessages).toHaveLength(1);
+    expect(typingStatuses).toEqual([1, 2]);
+  });
+
+  it("发送失败后重试完整结果，不静默丢失", async () => {
+    sendFailures = 1;
+    await startBot();
+    injectedMsgs.push(makeWeixinMessage("userA", "你好"));
+    await flush(900);
+    expect(sentMessages).toHaveLength(1);
+    expect(sentMessages[0].text).toContain("你好");
+  });
+
+  it("多次发送失败后保留结果并可通过请求 ID 重试", async () => {
+    sendFailures = 3;
+    await startBot();
+    injectedMsgs.push(makeWeixinMessage("userA", "你好"));
+    await flush(1500);
+    expect(sentMessages).toHaveLength(0);
+    const status = await tools.get("weixin_status").execute("status", {}, undefined, undefined, mockCtx);
+    const id = status.content[0].text.match(/发送失败待重试: (pi-weixin-[^\s,]+)/)?.[1];
+    expect(id).toBeTruthy();
+    const result = await tools.get("weixin_retry_reply").execute("retry", { reqId: id }, undefined, undefined, mockCtx);
+    expect(result.isError).toBe(false);
+    expect(sentMessages[0].text).toContain("你好");
+  });
+
   it("单条消息能到达 AI 并回复给发送者", async () => {
     await startBot();
 
@@ -338,6 +382,26 @@ describe("微信消息队列", () => {
 });
 
 describe("weixin_send 工具", () => {
+  it("工具发送最终结果后不再转发确认语", async () => {
+    respondMode = "silent";
+    await startBot();
+    injectedMsgs.push(makeWeixinMessage("userA", "你好"));
+    await flush();
+    await tools.get("weixin_send").execute("call", { text: "收到" }, undefined, undefined, mockCtx);
+    await emitAgentEnd([buildUserMessage(sentToAI[0]), buildAssistantMessage("已回复")]);
+    expect(sentMessages.map(m => m.text)).toEqual(["收到"]);
+  });
+
+  it("工具发送中间消息后仍发送完整最终结果", async () => {
+    respondMode = "silent";
+    await startBot();
+    injectedMsgs.push(makeWeixinMessage("userA", "你好"));
+    await flush();
+    await tools.get("weixin_send").execute("call", { text: "处理中", final: false }, undefined, undefined, mockCtx);
+    await emitAgentEnd([buildUserMessage(sentToAI[0]), buildAssistantMessage("完整结果")]);
+    expect(sentMessages.map(m => m.text)).toEqual(["处理中", "完整结果"]);
+  });
+
   it("未指定 to 时发给当前正在处理的用户", async () => {
     respondMode = "silent";
     await startBot();

@@ -8,7 +8,7 @@
  * 流程：媒体 item → 解析 AES 密钥 → 拼 CDN 下载 URL → 下载 → AES-128-ECB 解密 → 落盘
  */
 
-import { createDecipheriv } from "node:crypto";
+import { createDecipheriv, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { MessageItem } from "./types.ts";
@@ -185,17 +185,18 @@ export async function downloadMediaFromItem(item: MessageItem): Promise<Download
 
     if (kind === "voice") {
       const wav = await silkToWav(buf);
-      const name = `voice_${Date.now()}.${wav ? "wav" : "silk"}`;
+      const name = `voice_${randomUUID()}.${wav ? "wav" : "silk"}`;
       const path = join(mediaDir(), name);
       await writeFile(path, wav ?? buf);
       return { path, mime: wav ? "audio/wav" : "audio/silk", kind };
     }
 
     const fileName = kind === "file" ? item.file_item?.file_name : undefined;
-    const name = fileName || `${kind}_${Date.now()}`;
+    const safeName = fileName?.split(/[\\/]/).pop()?.replace(/[<>:"|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "").slice(-120) || kind;
+    const name = `${randomUUID()}_${safeName}`;
     const path = join(mediaDir(), name);
-    await writeFile(path, buf);
-    return { path, mime: mimeOf(name), kind, fileName };
+    await writeFile(path, buf, { flag: "wx" });
+    return { path, mime: mimeOf(name), kind, fileName: safeName };
   } catch (err) {
     console.error(`[weixinbot] ${kind} 下载/解密失败:`, err);
     return null;

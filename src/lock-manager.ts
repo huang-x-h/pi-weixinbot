@@ -4,7 +4,7 @@
  * 锁有效性 = 持有进程仍存活 && 心跳未超时。进程崩溃后其他 session 可自动抢占。
  */
 
-import { readFile, writeFile, unlink } from "node:fs/promises";
+import { mkdir, readFile, writeFile, unlink } from "node:fs/promises";
 import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getStateDir } from "./weixin-auth.ts";
@@ -101,33 +101,31 @@ function stopHeartbeat(): void {
   }
 }
 
-/** 尝试获取锁。锁属于自己时刷新心跳；属于失效进程时强制抢占。 */
+/** 原子获取锁；失效锁需人工确认后释放，避免并发抢占时删除新锁。 */
 export async function acquireLock(
   sessionId: string,
   accountId?: string,
 ): Promise<{ success: boolean; message: string; existingSession?: LockData }> {
   const now = Date.now();
-  const existing = await readLockFile();
-
-  if (existing && existing.sessionId !== sessionId && isAlive(existing)) {
-    return {
-      success: false,
-      message: `微信已被其他 session 占用 (PID: ${existing.pid}, Session: ${existing.sessionId.slice(0, 8)}...)`,
-      existingSession: existing,
-    };
+  await mkdir(getStateDir(), { recursive: true });
+  const data: LockData = { pid: process.pid, sessionId, timestamp: now, lastHeartbeat: now, accountId };
+  try {
+    await writeFile(lockPath(), JSON.stringify(data, null, 2), { encoding: "utf-8", flag: "wx" });
+  } catch (err: any) {
+    if (err?.code !== "EEXIST") throw err;
+    const existing = await readLockFile();
+    if (existing?.sessionId === sessionId && existing.pid === process.pid && currentSessionId === sessionId) {
+      await writeLockFile(data);
+    } else {
+      return {
+        success: false,
+        message: existing && isAlive(existing)
+          ? `微信已被其他 session 占用 (PID: ${existing.pid}, Session: ${existing.sessionId.slice(0, 8)}...)`
+          : "微信锁可能已失效或正在创建；请确认其他连接已停止后手动释放",
+        existingSession: existing ?? undefined,
+      };
+    }
   }
-
-  if (existing && existing.sessionId !== sessionId) {
-    console.log(`[weixinbot-lock] 检测到失效锁，强制抢占 (PID: ${existing.pid} 不存在或已超时)`);
-  }
-
-  await writeLockFile({
-    pid: process.pid,
-    sessionId,
-    timestamp: now,
-    lastHeartbeat: now,
-    accountId,
-  });
   currentSessionId = sessionId;
   startHeartbeat(sessionId, accountId);
 
@@ -158,7 +156,7 @@ export async function checkLockStatus(): Promise<{
 /** 强制释放锁（会中断其他 session 的连接，谨慎使用） */
 export async function forceReleaseLock(): Promise<boolean> {
   try {
-    await removeLockFile();
+    await unlink(lockPath());
     stopHeartbeat();
     currentSessionId = null;
     return true;

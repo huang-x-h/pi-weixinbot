@@ -74,6 +74,12 @@ async function request(params: {
 
 const baseInfo = (): BaseInfo => ({ channel_version: CHANNEL_VERSION });
 
+function checkBusinessResult(raw: string): void {
+  const result = JSON.parse(raw) as { ret?: number; errcode?: number; errmsg?: string };
+  const code = result.ret || result.errcode || 0;
+  if (code !== 0) throw new Error(`微信 API 错误 ${code}: ${result.errmsg || "请求失败"}`);
+}
+
 /**
  * 长轮询获取新消息。
  * 超时是正常情况（服务端 hold 35s），返回空响应让调用方继续轮询。
@@ -126,7 +132,7 @@ export async function sendMessage(params: {
     base_info: baseInfo(),
   } as SendMessageReq;
 
-  await request({
+  const raw = await request({
     method: "POST",
     baseUrl: params.baseUrl,
     endpoint: "ilink/bot/sendmessage",
@@ -134,6 +140,7 @@ export async function sendMessage(params: {
     token: params.token,
     timeoutMs: DEFAULT_API_TIMEOUT_MS,
   });
+  checkBusinessResult(raw);
 }
 
 /** 获取用户配置（含 typing_ticket），每用户首次调用一次即可 */
@@ -166,7 +173,7 @@ export async function sendTyping(params: {
   typingTicket: string;
   status: 1 | 2;
 }): Promise<void> {
-  await request({
+  const raw = await request({
     method: "POST",
     baseUrl: params.baseUrl,
     endpoint: "ilink/bot/sendtyping",
@@ -179,6 +186,7 @@ export async function sendTyping(params: {
     token: params.token,
     timeoutMs: 10000,
   });
+  checkBusinessResult(raw);
 }
 
 /** 通知微信侧机器人已上线 */
